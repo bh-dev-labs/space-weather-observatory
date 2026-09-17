@@ -7,6 +7,8 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
+authors = ["Bruce Hoppe"]
+repository = "https://github.com/bh-dev-labs/space-weather-observatory"
 
 [workspace.dependencies]
 swo-core = { path = "crates/swo-core" }
