@@ -2,7 +2,7 @@
  *  Run with `npm test` (Node's built-in runner, no browser). */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ChartStack } from "./chart.ts";
+import { ChartStack, seriesTimes } from "./chart.ts";
 import type { Observation, Series } from "./types.ts";
 
 function series(samples: Observation[], cadence = 60): Series {
@@ -84,4 +84,59 @@ test("X-ray axis ticks are labelled with the flare class they mark", async () =>
   assert.equal(xrayTickLabel(1e-6), "C  1e-6");
   assert.equal(xrayTickLabel(1e-4), "X  1e-4");
   assert.equal(xrayTickLabel(1e-9), "1e-9", "below class A there is no letter");
+});
+
+test("seriesTimes parses every sample once and is cached per Series object", () => {
+  const s = series([obs(0, 1), obs(1, 2), obs(2, null)]);
+  const times = seriesTimes(s);
+  assert.ok(times instanceof Float64Array);
+  assert.deepEqual(Array.from(times), [t0, t0 + 60_000, t0 + 120_000]);
+  // Same object back: the parse is not repeated on the next draw.
+  assert.equal(seriesTimes(s), times);
+  assert.equal(ChartStack.segments(s), ChartStack.segments(s));
+  // A different Series object (a new snapshot) gets its own index.
+  assert.notEqual(seriesTimes(series([obs(0, 1)])), times);
+});
+
+test("domainFor only considers samples inside the range, using pre-parsed times", () => {
+  const s = series([obs(0, 100), obs(10, 200), obs(20, 900)]);
+  const panel = { id: "p", title: "p", unit: "u", scale: "linear" as const, series: [{ series: s, colour: "#fff" }] };
+  // The 900 at minute 20 is outside the range and must not stretch the axis.
+  const d = ChartStack.domainFor(panel, { start: t0, end: t0 + 15 * 60_000 });
+  assert.equal(d.min, 100 - 10);
+  assert.equal(d.max, 200 + 10);
+  // Nothing in range: the documented fallback domain.
+  assert.deepEqual(ChartStack.domainFor(panel, { start: t0 + 3600_000, end: t0 + 7200_000 }), { min: 0, max: 1 });
+  // Log scales drop non-positive values rather than failing.
+  const logPanel = { ...panel, scale: "log" as const, series: [{ series: series([obs(0, 0), obs(1, 2e-6)]), colour: "#fff" }] };
+  assert.deepEqual(ChartStack.domainFor(logPanel, { start: t0, end: t0 + 3600_000 }), { min: 1e-6, max: 1e-5 });
+});
+
+test("scheduleRender draws immediately where there is no frame scheduler", () => {
+  (globalThis as any).ResizeObserver ??= class { observe() {} disconnect() {} };
+  (globalThis as any).window ??= { devicePixelRatio: 1 };
+  (globalThis as any).getComputedStyle ??= () => ({ getPropertyValue: () => "" });
+  const noop = () => {};
+  let draws = 0;
+  // render() resets the transform exactly once per draw.
+  const base = { measureText: () => ({ width: 40 }), setTransform: () => { draws++; } };
+  const ctx2d = new Proxy(base, { get: (t, k) => (k in t ? (t as any)[k] : noop) });
+  const canvas: any = {
+    getContext: () => ctx2d,
+    getBoundingClientRect: () => ({ width: 900, height: 420, top: 0, left: 0 }),
+    addEventListener() {},
+    style: {},
+    width: 900,
+    height: 420,
+  };
+  const chart = new ChartStack(canvas);
+  const before = draws;
+  assert.equal(typeof (globalThis as any).requestAnimationFrame, "undefined");
+  chart.setPanels([{ id: "s", title: "s", unit: "u", scale: "linear", series: [{ series: series([obs(0, 1), obs(1, 2)]), colour: "#fff" }] }]);
+  chart.setRange({ start: t0, end: t0 + 60_000 });
+  // Each setter rendered synchronously.
+  assert.equal(draws - before, 2);
+  chart.destroy();
+  chart.scheduleRender();
+  assert.equal(draws - before, 2, "a destroyed chart never draws again");
 });

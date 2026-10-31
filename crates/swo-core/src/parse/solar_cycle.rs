@@ -27,11 +27,7 @@ fn month(raw: &str) -> Result<NaiveDate, ParseError> {
 /// The provider's `-1` (occasionally `-1.0`) "not yet available" sentinel.
 /// Every real published value in these products is non-negative.
 fn sentinel(v: f64) -> Option<f64> {
-    if v < 0.0 {
-        None
-    } else {
-        Some(v)
-    }
+    if v < 0.0 { None } else { Some(v) }
 }
 
 #[derive(Debug, Deserialize)]

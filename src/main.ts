@@ -12,7 +12,7 @@ import { renderLearnView } from "./learn";
 import { buildPanels, renderMeaning, renderReadings, renderSidePanel, renderTimeline } from "./observatory";
 import { initUiScale, uiScale } from "./scale";
 import { renderSourcesView } from "./sources";
-import { datasetNow, Store, type SunPassband, type ViewName } from "./state";
+import { datasetNow, Store, type SunPassband, type ViewName, wallClockDependentDiffer } from "./state";
 import type { Lesson, SunImage } from "./types";
 import { SERIES } from "./types";
 import { snapshotsAt } from "./replay";
@@ -67,12 +67,7 @@ function render(): void {
   if (state.view === "observatory") {
     root!.append(renderReadings(state));
     root!.append(renderWorkspace());
-    root!.append(renderTimeline(state, {
-      onRange: (range) => { store.set({ range }); chart?.setRange(range); renderSideOnly(); },
-      onSelect: (time) => setSelection(time, true),
-      onTogglePause: () => { store.set({ paused: !store.get().paused }); renderSideOnly(); },
-      onReturnToNow: returnToNow,
-    }));
+    root!.append(renderTimeline(state, timelineCallbacks));
   } else {
     const container = el("div", { class: "view-scroll", style: "min-height:0;overflow:auto;grid-row:span 3" });
     if (state.view === "aurora") container.append(renderAuroraView(state));
@@ -223,6 +218,13 @@ function mountChart(): void {
   });
 }
 
+const timelineCallbacks = {
+  onRange: (range: { start: number; end: number }) => { store.set({ range }); chart?.setRange(range); renderSideOnly(); },
+  onSelect: (time: number) => setSelection(time, true),
+  onTogglePause: () => { store.set({ paused: !store.get().paused }); renderSideOnly(); },
+  onReturnToNow: () => returnToNow(),
+};
+
 /** Re-render only the parts that depend on the selection, so moving the
  *  crosshair does not rebuild (or re-announce) the whole page. */
 function renderSideOnly(): void {
@@ -230,14 +232,7 @@ function renderSideOnly(): void {
   const old = root!.querySelector(".side-panel");
   if (old) old.replaceWith(renderSidePanel(state, chart, exportSelection, exportChart, exportChartSvg));
   const timeline = root!.querySelector(".timeline");
-  if (timeline) {
-    timeline.replaceWith(renderTimeline(state, {
-      onRange: (range) => { store.set({ range }); chart?.setRange(range); renderSideOnly(); },
-      onSelect: (time) => setSelection(time, true),
-      onTogglePause: () => { store.set({ paused: !store.get().paused }); renderSideOnly(); },
-      onReturnToNow: returnToNow,
-    }));
-  }
+  if (timeline) timeline.replaceWith(renderTimeline(state, timelineCallbacks));
   const displayed = root!.querySelector(".displayed-time");
   if (displayed) displayed.textContent = fmtUtc(new Date(state.selection.time).toISOString(), true);
 }
@@ -271,7 +266,7 @@ function attachSplitter(splitter: HTMLElement): void {
     store.set({ sideWidth: width });
     const workspace = root!.querySelector(".workspace") as HTMLElement | null;
     workspace?.style.setProperty("--side-width", String(width));
-    chart?.render();
+    chart?.scheduleRender();
   });
   splitter.addEventListener("pointerup", () => { dragging = false; });
   // Keyboard-operable splitter, plus collapse/expand.
@@ -305,16 +300,75 @@ async function refreshAll(): Promise<void> {
 
 function applyDashboard(dashboard: import("./types").Dashboard): void {
   const state = store.get();
-  const now = datasetNow({ ...state, dashboard });
+  const previous = state.dashboard;
+  const now = datasetNow({ dashboard });
   const span = state.range.end - state.range.start || 6 * 3600_000;
   const patch: Partial<import("./state").AppState> = { dashboard, error: null };
   if (!state.paused && !state.selection.pinned) {
     patch.selection = { time: now, pinned: false };
     patch.range = { start: now - span, end: now };
   }
+  const selectionChanged = patch.selection !== undefined &&
+    (patch.selection.time !== state.selection.time || patch.selection.pinned !== state.selection.pinned);
+  const rangeChanged = patch.range !== undefined &&
+    (patch.range.start !== state.range.start || patch.range.end !== state.range.end);
+
+  // The page as rendered matches the state in the store only when the last
+  // render was of this view and nothing has reported an error since.
+  const viewRendered = lastRenderedView === state.view && state.error === null;
+
+  if (viewRendered && previous && previous.snapshot_id === dashboard.snapshot_id && !selectionChanged && !rangeChanged) {
+    // Same payloads as before: the series, scales and statements are identical,
+    // and the dataset clock (which every age label is measured against) is
+    // derived from them. What the backend judges against the wall clock can
+    // still move: product freshness, a bulletin reaching its valid_to, a Kp
+    // interval whose start the clock has just crossed. Re-render only then.
+    store.setSilently(patch);
+    if (wallClockDependentDiffer(previous, dashboard)) {
+      if (state.view === "observatory" && chart && chartCanvas?.isConnected) patchObservatory();
+      else render();
+    }
+    void refreshAlert();
+    return;
+  }
+
   store.set(patch);
-  render();
+  if (viewRendered && state.view === "observatory" && chart && chartCanvas?.isConnected) {
+    patchObservatory();
+  } else {
+    render();
+  }
   void refreshAlert();
+}
+
+/** A new snapshot in the view already on screen: feed the existing chart new
+ *  panels and swap the data-bearing sections in place. The header, footer,
+ *  canvas (with its listeners and ResizeObserver) and splitter survive; a
+ *  change of view still goes through render(). */
+function patchObservatory(): void {
+  const state = store.get();
+  const d = state.dashboard;
+  if (!d || !chart) return;
+  root!.setAttribute("aria-busy", "false");
+  chart.setRange(state.range);
+  chart.setSelection(state.selection);
+  chart.setPanels(buildPanels(d));
+  const readings = root!.querySelector(".readings");
+  if (readings) readings.replaceWith(renderReadings(state));
+  const meaning = root!.querySelector(".meaning-panel");
+  if (meaning) {
+    meaning.replaceWith(renderMeaning(state, () => {
+      store.set({ meaningCollapsed: !store.get().meaningCollapsed });
+      render();
+    }));
+  }
+  const badge = root!.querySelector(".mode-badge");
+  if (badge) {
+    const mode = d.mode;
+    badge.className = `mode-badge ${mode}`;
+    badge.textContent = mode === "live" ? "Live" : mode === "demo" ? "Demonstration" : "Replay";
+  }
+  renderSideOnly();
 }
 
 async function refreshAlert(): Promise<void> {

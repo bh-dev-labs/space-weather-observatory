@@ -8,8 +8,8 @@
 //! The only network traffic is HTTP to the Ollama endpoint, which defaults to
 //! this machine. Nothing is sent anywhere else.
 
-use crate::{prompts, reports, SwoServer};
-use serde_json::{json, Value};
+use crate::{SwoServer, prompts, reports};
+use serde_json::{Value, json};
 use std::time::Duration;
 
 const DEFAULT_HOST: &str = "http://127.0.0.1:11434";
@@ -27,6 +27,34 @@ pub struct Ollama {
     host: String,
     model: Option<String>,
     http: reqwest::Client,
+}
+
+/// Upper bound on any reply body. A chat reply is a few kilobytes of text; this
+/// keeps a misconfigured or hostile `OLLAMA_HOST` from filling memory.
+const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Reads a JSON body while enforcing `limit`, instead of buffering an unbounded body.
+async fn read_json_capped(resp: reqwest::Response, limit: usize) -> Result<Value, String> {
+    if let Some(len) = resp.content_length()
+        && len > limit as u64
+    {
+        return Err(format!(
+            "Ollama reply too large ({len} bytes; limit {limit})"
+        ));
+    }
+    let mut body: Vec<u8> = Vec::new();
+    let mut resp = resp;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("unexpected reply from Ollama: {e}"))?
+    {
+        if body.len() + chunk.len() > limit {
+            return Err(format!("Ollama reply too large (over {limit} bytes)"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|e| format!("unexpected reply from Ollama: {e}"))
 }
 
 impl Ollama {
@@ -67,15 +95,13 @@ impl Ollama {
         if let Some(m) = &self.model {
             return Ok(m.clone());
         }
-        let tags: Value = self
+        let tags = self
             .http
             .get(format!("{}/api/tags", self.host))
             .send()
             .await
-            .map_err(|e| self.unreachable(e))?
-            .json()
-            .await
-            .map_err(|e| format!("unexpected reply from Ollama: {e}"))?;
+            .map_err(|e| self.unreachable(e))?;
+        let tags: Value = read_json_capped(tags, MAX_REPLY_BYTES).await?;
         let names: Vec<&str> = tags["models"]
             .as_array()
             .map(|a| a.iter().filter_map(|m| m["name"].as_str()).collect())
@@ -132,10 +158,7 @@ impl Ollama {
             .await
             .map_err(|e| self.unreachable(e))?;
         let ok = resp.status().is_success();
-        let value: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("unexpected reply from Ollama: {e}"))?;
+        let value: Value = read_json_capped(resp, MAX_REPLY_BYTES).await?;
         Ok(if ok {
             Ok(value["message"].clone())
         } else {

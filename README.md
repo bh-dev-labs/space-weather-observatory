@@ -12,6 +12,9 @@ four lessons over a frozen real dataset.
 No account, no cloud, no telemetry, no runtime language model. Every number on screen
 carries its provider, instrument, timestamp, quality and source URL.
 
+**Try it in your browser:** <https://bh-dev-labs.github.io/space-weather-observatory/> — the
+same interface over the frozen demonstration dataset, no install, no backend, no network.
+
 **New here? See `QUICKSTART.md`** — the fastest path from clone to a running app.
 
 **Optional: plain-language reports from a local language model.** `swo-mcp` is a separate
@@ -88,7 +91,7 @@ Set it up with [`docs/local-llm-quickstart.md`](docs/local-llm-quickstart.md).
 
 ## Run from source
 
-Prerequisites: Rust (stable), Node 24+, and the Tauri platform prerequisites for your OS
+Prerequisites: Rust 1.90+ (stable), Node 24+, and the Tauri platform prerequisites for your OS
 (<https://v2.tauri.app/start/prerequisites/>). No Python.
 
 ```bash

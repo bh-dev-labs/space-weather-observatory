@@ -3,11 +3,11 @@
 
 use chrono::{DateTime, Utc};
 use rmcp::handler::server::wrapper::Parameters;
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 use swo_mcp::detail::{FlaresRequest, KpRequest};
 use swo_mcp::{
-    glossary, ollama, reports, ExplainRequest, SaveReportRequest, SolarWindRequest, SwoServer,
+    ExplainRequest, SaveReportRequest, SolarWindRequest, SwoServer, glossary, ollama, reports,
 };
 
 const CAPTURED_AT: &str = "2026-09-06T18:04:00Z";
@@ -54,11 +54,16 @@ fn cache() -> Connection {
 fn insert(conn: &Connection, products: &[(&str, &str, &str)]) {
     for &(product, file, url) in products {
         let payload = fixture(file);
-        let sha = format!("{:x}", Sha256::digest(payload.as_bytes()));
+        let sha: String = Sha256::digest(payload.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         conn.execute(
             "INSERT INTO snapshots (product, source_url, retrieved_at, sha256, payload)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![product, url, CAPTURED_AT, sha, payload],
+            // Stored the way the desktop app writes it (`DateTime<Utc>::to_rfc3339`,
+            // fixed "+00:00" offset) so string ordering in queries matches production.
+            params![product, url, t(CAPTURED_AT).to_rfc3339(), sha, payload],
         )
         .unwrap();
     }
@@ -170,18 +175,21 @@ async fn solar_wind_carries_provenance_and_consistent_summary() {
     let r = server().get_solar_wind(Parameters(req)).await.unwrap().0;
 
     assert_eq!(r.sources.len(), 2);
-    assert!(r
-        .sources
-        .iter()
-        .all(|s| s.retrieved_at == "2026-09-06T18:04:00Z"));
+    assert!(
+        r.sources
+            .iter()
+            .all(|s| s.retrieved_at == "2026-09-06T18:04:00Z")
+    );
     assert!(r.sources.iter().all(|s| s.payload_sha256.len() == 64));
 
     // Samples are oldest-first and inside the window.
     let times: Vec<&str> = r.speed_km_s.iter().map(|s| s.time.as_str()).collect();
     assert!(times.windows(2).all(|w| w[0] <= w[1]));
-    assert!(times
-        .iter()
-        .all(|&x| x >= r.window_start.as_str() && x <= r.window_end.as_str()));
+    assert!(
+        times
+            .iter()
+            .all(|&x| x >= r.window_start.as_str() && x <= r.window_end.as_str())
+    );
 
     // Summary agrees with the samples it summarises.
     let s = &r.summary.speed_km_s;
@@ -189,6 +197,16 @@ async fn solar_wind_carries_provenance_and_consistent_summary() {
     assert_eq!(s.max, vals.iter().copied().reduce(f64::max));
     assert_eq!(s.missing, r.speed_km_s.len() - vals.len());
     assert!(r.summary.bz_southward_minutes <= r.bz_gsm_nt.len());
+}
+
+#[tokio::test]
+async fn replay_at_exactly_the_capture_instant_finds_the_snapshot() {
+    let req = SolarWindRequest {
+        window_minutes: Some(60),
+        at: Some(CAPTURED_AT.into()),
+    };
+    let r = server().get_solar_wind(Parameters(req)).await.unwrap().0;
+    assert_eq!(r.sources.len(), 2);
 }
 
 #[tokio::test]
@@ -241,10 +259,11 @@ async fn missing_products_are_reported_missing_never_quiet() {
     assert!(d.solar_wind.is_some());
     assert!(d.kp_index.is_none() && d.noaa_scales.is_none());
     assert!(d.unavailable.iter().any(|u| u.starts_with("noaa_scales")));
-    assert!(d
-        .statements
-        .iter()
-        .any(|s| s.headline == "NOAA scale status unavailable"));
+    assert!(
+        d.statements
+            .iter()
+            .any(|s| s.headline == "NOAA scale status unavailable")
+    );
 }
 
 #[tokio::test]
@@ -295,15 +314,17 @@ async fn kp_kinds_are_never_merged() {
     assert!(r.forecast.iter().all(|p| p.kind == "forecast"));
     assert!(!r.forecast.is_empty() && !(r.observed.is_empty() && r.estimated.is_empty()));
     // Nothing labelled as measured begins after the retrieval.
-    assert!(r
-        .observed
-        .iter()
-        .chain(&r.estimated)
-        .all(|p| p.interval_start.as_str() <= CAPTURED_AT));
-    assert!(r
-        .estimated_not_yet_begun
-        .iter()
-        .all(|p| p.interval_start.as_str() > CAPTURED_AT));
+    assert!(
+        r.observed
+            .iter()
+            .chain(&r.estimated)
+            .all(|p| p.interval_start.as_str() <= CAPTURED_AT)
+    );
+    assert!(
+        r.estimated_not_yet_begun
+            .iter()
+            .all(|p| p.interval_start.as_str() > CAPTURED_AT)
+    );
 }
 
 #[tokio::test]
@@ -342,10 +363,12 @@ async fn flare_events_agree_with_the_classifier_and_threshold() {
         min_class: Some("Z".into()),
         at: None,
     };
-    assert!(full_server()
-        .get_xray_flares(Parameters(bad))
-        .await
-        .is_err());
+    assert!(
+        full_server()
+            .get_xray_flares(Parameters(bad))
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -353,10 +376,11 @@ async fn interpretation_comes_from_the_rule_layer() {
     let r = full_server().get_interpretation().await.unwrap().0;
     assert_eq!(r.rule_version, swo_core::interpret::RULE_VERSION);
     assert!(!r.statements.is_empty());
-    assert!(r
-        .statements
-        .iter()
-        .all(|s| s.rule_version == r.rule_version && !s.source_ref.is_empty()));
+    assert!(
+        r.statements
+            .iter()
+            .all(|s| s.rule_version == r.rule_version && !s.source_ref.is_empty())
+    );
     assert!(
         r.statements.iter().any(|s| s.basis == "Interpretation"),
         "the solar-wind note is labelled as interpretation"
@@ -484,9 +508,11 @@ async fn a_saved_report_is_framed_with_computed_numbers_and_stays_current() {
         .speed_km_s
         .latest
         .unwrap();
-    assert!(report
-        .markdown
-        .contains(&format!("| Solar-wind speed | {speed:.0} km/s |")));
+    assert!(
+        report
+            .markdown
+            .contains(&format!("| Solar-wind speed | {speed:.0} km/s |"))
+    );
 }
 
 #[tokio::test]
@@ -578,9 +604,11 @@ fn thinking_blocks_are_removed_from_model_output() {
 async fn chat_tools_are_read_only_and_all_dispatchable() {
     let server = full_server().with_reports_dir(reports_dir("chat"));
     let tools = server.chat_tools();
-    assert!(tools
-        .iter()
-        .all(|t| t.name != "save_report" && t.name != "get_solar_wind"));
+    assert!(
+        tools
+            .iter()
+            .all(|t| t.name != "save_report" && t.name != "get_solar_wind")
+    );
     for tool in &tools {
         let result = server
             .call_tool_json(&tool.name, serde_json::Value::Null)
@@ -597,10 +625,12 @@ async fn chat_tools_are_read_only_and_all_dispatchable() {
         .await
         .unwrap();
     assert_eq!(v["entries"][0]["id"], "bz");
-    assert!(server
-        .call_tool_json("save_report", serde_json::json!({}))
-        .await
-        .is_err());
+    assert!(
+        server
+            .call_tool_json("save_report", serde_json::json!({}))
+            .await
+            .is_err()
+    );
 }
 
 #[test]
@@ -624,7 +654,7 @@ fn the_footer_reports_the_age_of_real_time_data_not_of_monthly_products() {
 
 #[test]
 fn registering_merges_into_an_existing_config_and_is_idempotent() {
-    use swo_mcp::register::{remove, upsert, Change, SERVER_NAME};
+    use swo_mcp::register::{Change, SERVER_NAME, remove, upsert};
     let existing = r#"{ "mcpServers": { "other": { "command": "/bin/other", "args": ["x"] } }, "preferences": { "a": 1 } }"#;
 
     let (text, change) = upsert(Some(existing), "/usr/local/bin/swo-mcp").unwrap();
@@ -671,7 +701,7 @@ fn a_config_that_is_not_valid_json_is_refused_not_repaired() {
 
 #[test]
 fn editing_a_config_file_backs_it_up_first_and_skips_no_op_writes() {
-    use swo_mcp::register::{edit_file, upsert, Change};
+    use swo_mcp::register::{Change, edit_file, upsert};
     let path = reports_dir("register").join("claude_desktop_config.json");
     let original = r#"{"mcpServers":{"other":{"command":"/bin/other"}}}"#;
     std::fs::write(&path, original).unwrap();

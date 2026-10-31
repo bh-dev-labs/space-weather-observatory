@@ -2,8 +2,17 @@
 //! the platform's per-user configuration directory.
 
 use serde::{Deserialize, Serialize};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use swo_core::alert::AlertSettings;
+
+/// Accepted range for `cache_limit_mb`. The lower bound keeps room for one
+/// snapshot per product; the upper bound keeps `cache_limit_mb * 1024 * 1024`
+/// far from overflowing and the cache far from filling a disk.
+pub const CACHE_LIMIT_MB_RANGE: RangeInclusive<u64> = 16..=10_240;
+/// Accepted range for `snapshot_retention`. Zero would delete every snapshot,
+/// including last-known-good.
+pub const SNAPSHOT_RETENTION_RANGE: RangeInclusive<u32> = 1..=10_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -66,6 +75,7 @@ impl Settings {
                 if s.alert.validate().is_err() {
                     s.alert = AlertSettings::default();
                 }
+                s.clamp_limits();
                 s
             }
             Err(_) => {
@@ -73,6 +83,56 @@ impl Settings {
                 Self::default()
             }
         }
+    }
+
+    /// Check the cache bounds. Returns a plain-language explanation on failure,
+    /// so the UI can reject the value rather than silently coerce it.
+    pub fn validate_limits(&self) -> Result<(), String> {
+        if !CACHE_LIMIT_MB_RANGE.contains(&self.cache_limit_mb) {
+            return Err(format!(
+                "Cache limit must be between {} and {} MB.",
+                CACHE_LIMIT_MB_RANGE.start(),
+                CACHE_LIMIT_MB_RANGE.end()
+            ));
+        }
+        if !SNAPSHOT_RETENTION_RANGE.contains(&self.snapshot_retention) {
+            return Err(format!(
+                "Snapshot retention must be between {} and {}.",
+                SNAPSHOT_RETENTION_RANGE.start(),
+                SNAPSHOT_RETENTION_RANGE.end()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Replace out-of-range cache bounds read from disk with the defaults.
+    /// Used on load, where there is no user to report an error to. Returns
+    /// whether anything was changed.
+    pub fn clamp_limits(&mut self) -> bool {
+        let defaults = Self::default();
+        let mut changed = false;
+        if !CACHE_LIMIT_MB_RANGE.contains(&self.cache_limit_mb) {
+            eprintln!(
+                "settings: cache_limit_mb {} out of range, using {}",
+                self.cache_limit_mb, defaults.cache_limit_mb
+            );
+            self.cache_limit_mb = defaults.cache_limit_mb;
+            changed = true;
+        }
+        if !SNAPSHOT_RETENTION_RANGE.contains(&self.snapshot_retention) {
+            eprintln!(
+                "settings: snapshot_retention {} out of range, using {}",
+                self.snapshot_retention, defaults.snapshot_retention
+            );
+            self.snapshot_retention = defaults.snapshot_retention;
+            changed = true;
+        }
+        changed
+    }
+
+    /// The cache limit in bytes, without any possibility of overflow.
+    pub fn cache_limit_bytes(&self) -> u64 {
+        self.cache_limit_mb.saturating_mul(1024 * 1024)
     }
 
     pub fn save(&self, config_dir: &Path) -> std::io::Result<()> {
@@ -118,6 +178,51 @@ mod tests {
         .unwrap();
         let loaded = Settings::load(dir.path());
         assert_eq!(loaded.alert, AlertSettings::default());
+    }
+
+    #[test]
+    fn out_of_range_cache_bounds_on_disk_fall_back_to_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            Settings::path(dir.path()),
+            format!(
+                r#"{{"cache_limit_mb":{},"snapshot_retention":0}}"#,
+                u64::MAX
+            ),
+        )
+        .unwrap();
+        let s = Settings::load(dir.path());
+        assert_eq!(s.cache_limit_mb, Settings::default().cache_limit_mb);
+        assert_eq!(s.snapshot_retention, Settings::default().snapshot_retention);
+        assert_eq!(s.cache_limit_bytes(), 256 * 1024 * 1024);
+    }
+
+    #[test]
+    fn cache_bounds_are_validated_in_plain_language() {
+        let mut s = Settings::default();
+        assert!(s.validate_limits().is_ok());
+        s.cache_limit_mb = 0;
+        assert!(s.validate_limits().unwrap_err().contains("Cache limit"));
+        s.cache_limit_mb = 10_241;
+        assert!(s.validate_limits().is_err());
+        s.cache_limit_mb = 16;
+        s.snapshot_retention = 0;
+        assert!(s.validate_limits().unwrap_err().contains("retention"));
+        s.snapshot_retention = 10_001;
+        assert!(s.validate_limits().is_err());
+        s.snapshot_retention = 10_000;
+        assert!(s.validate_limits().is_ok());
+        let mut huge = Settings {
+            cache_limit_mb: u64::MAX,
+            ..Settings::default()
+        };
+        assert_eq!(
+            huge.cache_limit_bytes(),
+            u64::MAX,
+            "saturates, never panics"
+        );
+        assert!(huge.clamp_limits());
+        assert!(!huge.clamp_limits(), "already in range");
     }
 
     #[test]

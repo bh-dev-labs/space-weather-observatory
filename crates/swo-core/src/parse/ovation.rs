@@ -15,7 +15,7 @@
 //! The lead time between them varies; the "30-minute" name is not treated as a
 //! fixed arrival promise.
 
-use super::{parse_swpc_time, ParseError};
+use super::{ParseError, parse_swpc_time};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
@@ -81,17 +81,39 @@ pub fn parse(payload: &str) -> Result<AuroraGrid, ParseError> {
         });
     }
 
+    // Validate every cell before any of it is used as an index: the provider
+    // documents lon 0..359 east and lat -90..90, and a malformed grid must be
+    // a schema error, never an out-of-bounds write or an integer overflow.
     let mut lon_max = i32::MIN;
     let mut lat_min = i32::MAX;
     let mut lat_max = i32::MIN;
     for c in &raw.coordinates {
+        if !c.iter().all(|v| v.is_finite()) {
+            return Err(ParseError::Schema {
+                product: "ovation aurora",
+                detail: format!("non-finite grid cell {c:?}"),
+            });
+        }
+        if !(0.0..=359.0).contains(&c[0]) || !(-90.0..=90.0).contains(&c[1]) {
+            return Err(ParseError::Schema {
+                product: "ovation aurora",
+                detail: format!("grid cell {c:?} is outside lon 0..=359 / lat -90..=90"),
+            });
+        }
         lon_max = lon_max.max(c[0] as i32);
         lat_min = lat_min.min(c[1] as i32);
         lat_max = lat_max.max(c[1] as i32);
     }
+    // Both counts are in 1..=360 after the range check above; keep the
+    // arithmetic checked anyway so a future loosening cannot overflow.
     let lon_count = (lon_max + 1) as usize;
     let lat_count = (lat_max - lat_min + 1) as usize;
-    let expected = lon_count * lat_count;
+    let expected = lon_count
+        .checked_mul(lat_count)
+        .ok_or_else(|| ParseError::Schema {
+            product: "ovation aurora",
+            detail: format!("grid {lon_count}x{lat_count} is too large"),
+        })?;
     if raw.coordinates.len() != expected {
         return Err(ParseError::Schema {
             product: "ovation aurora",
@@ -104,10 +126,14 @@ pub fn parse(payload: &str) -> Result<AuroraGrid, ParseError> {
 
     let mut values = vec![f32::NAN; expected];
     for c in &raw.coordinates {
-        let lon = c[0] as i32;
-        let lat = c[1] as i32;
-        let row = (lat - lat_min) as usize;
-        values[row * lon_count + lon as usize] = c[2] as f32;
+        let lon = c[0] as usize;
+        let row = (c[1] as i32 - lat_min) as usize;
+        let idx = row * lon_count + lon;
+        let slot = values.get_mut(idx).ok_or_else(|| ParseError::Schema {
+            product: "ovation aurora",
+            detail: format!("grid cell {c:?} falls outside the {lon_count}x{lat_count} grid"),
+        })?;
+        *slot = c[2] as f32;
     }
     if values.iter().any(|v| v.is_nan()) {
         return Err(ParseError::Schema {
@@ -216,5 +242,38 @@ mod tests {
         let payload = r#"{"Observation Time":"2026-09-06T17:55:00Z","Forecast Time":"2026-09-06T18:25:00Z",
             "Data Format":"[X, Y, Value]","coordinates":[[0,0,1]]}"#;
         assert!(parse(payload).is_err());
+    }
+
+    fn grid_payload(coords: &str) -> String {
+        format!(
+            r#"{{"Observation Time":"2026-09-06T17:55:00Z","Forecast Time":"2026-09-06T18:25:00Z",
+            "Data Format":"[Longitude, Latitude, Aurora]","coordinates":{coords}}}"#
+        )
+    }
+
+    #[test]
+    fn a_negative_longitude_is_an_error_not_a_panic() {
+        // lon_max is 0 so a naive count expects 1 lon x 2 lats = 2 cells, which
+        // matches; the -1 then becomes usize::MAX as an index.
+        let payload = grid_payload("[[-1,0,1],[0,1,2]]");
+        assert!(parse(&payload).is_err());
+    }
+
+    #[test]
+    fn an_out_of_range_latitude_is_an_error_not_a_panic() {
+        let payload = grid_payload("[[0,91,1]]");
+        assert!(parse(&payload).is_err());
+        let payload = grid_payload("[[0,-91,1]]");
+        assert!(parse(&payload).is_err());
+    }
+
+    #[test]
+    fn a_non_finite_cell_is_an_error_not_a_panic() {
+        // JSON cannot carry NaN; an overflowing literal is the closest a
+        // payload can get to a non-finite cell, and must be rejected too.
+        let payload = grid_payload("[[0,0,1e999]]");
+        assert!(parse(&payload).is_err());
+        let payload = grid_payload("[[1e999,0,1]]");
+        assert!(parse(&payload).is_err());
     }
 }

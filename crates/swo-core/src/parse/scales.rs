@@ -7,7 +7,7 @@
 //! `"1"`..`"3"` are forecast days. The three domains are always kept apart; the
 //! application never combines them into a single storm score (spec §6).
 
-use super::{parse_swpc_time, ParseError};
+use super::{ParseError, parse_swpc_time};
 use crate::model::{NoaaScale, ScaleDomain};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;

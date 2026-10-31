@@ -10,7 +10,7 @@
 //! interval, not an instant, and it is not a continuously sampled local
 //! magnetic field (spec §7). Interval start and length are preserved.
 
-use super::{parse_swpc_time, ParseError};
+use super::{ParseError, parse_swpc_time};
 use crate::model::{Observation, Quality, TimePrecision};
 use serde::Deserialize;
 

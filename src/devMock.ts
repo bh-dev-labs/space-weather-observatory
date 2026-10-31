@@ -17,7 +17,8 @@ const cache = new Map<string, unknown>();
 
 async function fixture<T>(name: string): Promise<T> {
   if (!cache.has(name)) {
-    const res = await fetch(`/dev-fixtures/${name}.json`);
+    // Relative so the preview also works from a sub-path (GitHub Pages).
+    const res = await fetch(`./dev-fixtures/${name}.json`);
     if (!res.ok) throw new Error(`preview fixture ${name} unavailable`);
     cache.set(name, await res.json());
   }

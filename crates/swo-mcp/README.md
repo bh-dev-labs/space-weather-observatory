@@ -109,7 +109,7 @@ cargo build --release -p swo-mcp
 cargo test -p swo-mcp          # fixture-only, fixed clock, no network, no language model
 ```
 
-Requires Rust 1.88+ (rmcp 3.x); the rest of the workspace keeps its 1.82 floor.
+Requires Rust 1.90+, the same floor as the rest of the workspace (Rust 2024 edition).
 
 ## Privacy
 

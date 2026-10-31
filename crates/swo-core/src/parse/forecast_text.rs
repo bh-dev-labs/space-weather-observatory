@@ -158,16 +158,16 @@ fn parse_kp_table(text: &str, issued: DateTime<Utc>) -> (Vec<NaiveDate>, Vec<KpF
                 if day_idx >= days.len() {
                     break;
                 }
-                if let Some(date) = days.get(day_idx) {
-                    if let Some(start) = date.and_hms_opt(hour, 0, 0) {
-                        cells.push(KpForecastCell {
-                            interval_start: Utc.from_utc_datetime(&start),
-                            interval_seconds: 3 * 3600,
-                            kp,
-                            noaa_scale: None,
-                        });
-                        pending = Some(cells.len() - 1);
-                    }
+                if let Some(date) = days.get(day_idx)
+                    && let Some(start) = date.and_hms_opt(hour, 0, 0)
+                {
+                    cells.push(KpForecastCell {
+                        interval_start: Utc.from_utc_datetime(&start),
+                        interval_seconds: 3 * 3600,
+                        kp,
+                        noaa_scale: None,
+                    });
+                    pending = Some(cells.len() - 1);
                 }
                 day_idx += 1;
             }

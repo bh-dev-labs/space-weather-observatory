@@ -74,7 +74,7 @@ by `swo-mcp`, not by the model, so they are right whichever model you pick.
 
 ## Step 4. Install swo-mcp
 
-You need [Rust](https://rustup.rs) 1.88 or newer (`rustup update stable`). From the repository folder:
+You need [Rust](https://rustup.rs) 1.90 or newer (`rustup update stable`). From the repository folder:
 
 **macOS**
 

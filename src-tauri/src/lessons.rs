@@ -205,7 +205,7 @@ ways, but three separate ones."
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::{assemble, Mode};
+    use crate::snapshot::{Mode, assemble};
 
     #[test]
     fn there_are_exactly_four_complete_lessons() {

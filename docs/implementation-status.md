@@ -63,3 +63,24 @@ not been visually verified in this continuation. See release-readiness.md for pa
 1. Run Windows CI (`scripts/build-windows.ps1` via `.github/workflows/windows-release.yml`) and the clean-machine checklist in `docs/windows-build.md`.
 2. Verify native replay, exports, focus order, multi-monitor window restoration, and the new sun-image sequence playback controls — all via a real GUI pass (browser automation was unavailable in every session so far).
 3. Extend configurable local time display to the timeline.
+
+## Maintenance pass — 2026-10-23
+
+Toolchain and dependencies moved to current versions: Rust 2024 edition with a 1.90 floor
+(Tauri 2.12 requires it; `swo-mcp` no longer needs its own floor), Tauri 2.12 / plugins,
+reqwest 0.13.5, tokio 1.54, rmcp 3.7, sha2 0.11, base64 0.23, dirs 7; TypeScript 7.0,
+Vite 8.3, Tauri JS 2.12. `cargo audit` is clean of vulnerabilities (rustls, quinn-proto,
+rustls-webpki, webpki-root-certs advisories resolved); remaining warnings are unmaintained
+GTK/zbus crates pulled in only by Tauri on Linux. `npm audit` reports zero findings.
+
+Security audit (no high or medium findings) and performance audit were run; everything they
+raised was implemented: parser bounds checks in `ovation.rs` and `bulletins.rs`, redirect
+and HTTPS policy plus response-size caps in `providers.rs`, bounded `step_minutes` and
+digit-only Helioviewer ids in `imagery.rs`, settings range validation, a scoped
+`opener:allow-open-url` capability, SHA-pinned GitHub Actions with `permissions: contents:
+read`, a `cargo audit` CI job, a release profile (`lto = "fat"`, `strip`), demo fixtures
+and source maps kept out of the desktop bundle, a cached assembled dashboard, cheaper SQLite
+limit enforcement, and render coalescing in the chart stack. A GitHub Pages workflow now
+publishes the browser preview on push to `main` (enable Pages → "GitHub Actions" once).
+Two Claude Code subagents live in `.claude/agents/`: `critic` (adversarial read-only review)
+and `tester` (writes and runs tests only).

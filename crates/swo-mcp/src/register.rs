@@ -6,7 +6,7 @@
 //! own entry; refuse a file that is not valid JSON rather than "repairing" it;
 //! and copy the file to a timestamped backup before every change.
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
 /// Name of our entry under `mcpServers`.

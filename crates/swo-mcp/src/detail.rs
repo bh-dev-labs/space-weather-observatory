@@ -3,7 +3,7 @@
 //! of each; these give the series behind it.
 
 use crate::dashboard::{KpPoint, Source};
-use crate::{rfc3339, snapshot_at, Snapshot};
+use crate::{Snapshot, rfc3339, snapshot_at};
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::Connection;
 use schemars::JsonSchema;

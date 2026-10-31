@@ -22,14 +22,15 @@ pub mod status;
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use rmcp::{
+    Json, ServerHandler,
     handler::server::{
         router::{prompt::PromptRouter, tool::ToolRouter},
         wrapper::Parameters,
     },
     model::{Implementation, PromptMessage, Role, ServerCapabilities, ServerConfig},
-    prompt, prompt_handler, prompt_router, tool, tool_handler, tool_router, Json, ServerHandler,
+    prompt, prompt_handler, prompt_router, tool, tool_handler, tool_router,
 };
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -107,7 +108,7 @@ pub(crate) fn snapshot_at(
             .query_row(
                 "SELECT source_url, retrieved_at, sha256, payload FROM snapshots
                  WHERE product = ?1
-                 ORDER BY datetime(retrieved_at) DESC, id DESC LIMIT 1",
+                 ORDER BY retrieved_at DESC, id DESC LIMIT 1",
                 params![product],
                 row,
             )
@@ -115,8 +116,8 @@ pub(crate) fn snapshot_at(
         Some(t) => conn
             .query_row(
                 "SELECT source_url, retrieved_at, sha256, payload FROM snapshots
-                 WHERE product = ?1 AND datetime(retrieved_at) <= datetime(?2)
-                 ORDER BY datetime(retrieved_at) DESC, id DESC LIMIT 1",
+                 WHERE product = ?1 AND retrieved_at <= ?2
+                 ORDER BY retrieved_at DESC, id DESC LIMIT 1",
                 params![product, t.to_rfc3339()],
                 row,
             )
@@ -434,7 +435,7 @@ impl SwoServer {
             other => {
                 return Err(format!(
                     "cache schema {other:?} not supported (expected {SUPPORTED_SCHEMA})"
-                ))
+                ));
             }
         }
         Ok(())

@@ -16,10 +16,11 @@
 //!   point-in-time `Issued` records, never as conditions "in effect".
 //! - A missing bulletin is never evidence of quiet conditions.
 
-use super::{parse_swpc_time, ParseError};
+use super::{ParseError, parse_swpc_time};
 use crate::model::{ForecastRecord, ForecastStatus, NoaaScale, ScaleDomain};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
 
 pub const URL: &str = "https://services.swpc.noaa.gov/products/alerts.json";
 pub const PAGE_URL: &str = "https://www.spaceweather.gov/products/alerts-watches-and-warnings";
@@ -93,23 +94,21 @@ fn parse_scale(body: &str) -> Option<NoaaScale> {
         .lines()
         .map(|l| l.trim())
         .find(|l| l.to_ascii_lowercase().starts_with("noaa scale:"))
-    {
-        if let Some(s) = line
+        && let Some(s) = line
             .split(':')
             .nth(1)
             .and_then(|v| v.split_whitespace().next())
             .and_then(scale_token)
-        {
-            return Some(s);
-        }
+    {
+        return Some(s);
     }
     // "WATCH: Geomagnetic Storm Category G1 Predicted"
     let toks: Vec<&str> = body.split_whitespace().collect();
     for w in toks.windows(2) {
-        if w[0].eq_ignore_ascii_case("category") {
-            if let Some(s) = scale_token(w[1]) {
-                return Some(s);
-            }
+        if w[0].eq_ignore_ascii_case("category")
+            && let Some(s) = scale_token(w[1])
+        {
+            return Some(s);
         }
     }
     None
@@ -209,28 +208,44 @@ pub fn parse(payload: &str) -> Result<Vec<Bulletin>, ParseError> {
 /// Decide each bulletin's status at `now`, using the whole set so that
 /// cancellations, extensions and supersessions can be honoured.
 pub fn resolve_statuses(bulletins: &[Bulletin], now: DateTime<Utc>) -> Vec<ForecastRecord> {
+    // Index the references once so each bulletin is a set lookup rather than
+    // a scan of the whole list.
+    let cancels: HashSet<(String, &str)> = bulletins
+        .iter()
+        .filter(|o| o.kind == BulletinKind::Cancellation)
+        .filter_map(|o| Some((o.message_code_family(), o.cancels_serial.as_deref()?)))
+        .collect();
+    let extends: HashSet<(String, &str)> = bulletins
+        .iter()
+        .filter_map(|o| Some((o.message_code_family(), o.extends_serial.as_deref()?)))
+        .collect();
+    // Latest issue time of a superseding watch, per family.
+    let mut superseding_watch: HashMap<String, DateTime<Utc>> = HashMap::new();
+    for o in bulletins
+        .iter()
+        .filter(|o| o.kind == BulletinKind::Watch && o.supersedes_prior)
+    {
+        superseding_watch
+            .entry(o.message_code_family())
+            .and_modify(|t| *t = (*t).max(o.issued_at))
+            .or_insert(o.issued_at);
+    }
+
     let mut out = Vec::with_capacity(bulletins.len());
     for b in bulletins {
-        let cancelled = b.serial.as_ref().is_some_and(|serial| {
-            bulletins.iter().any(|other| {
-                other.kind == BulletinKind::Cancellation
-                    && other.cancels_serial.as_ref() == Some(serial)
-                    && other.message_code_family() == b.message_code_family()
-            })
-        });
-        let extended = b.serial.as_ref().is_some_and(|serial| {
-            bulletins.iter().any(|other| {
-                other.extends_serial.as_ref() == Some(serial)
-                    && other.message_code_family() == b.message_code_family()
-            })
-        });
+        let family = b.message_code_family();
+        let cancelled = b
+            .serial
+            .as_deref()
+            .is_some_and(|serial| cancels.contains(&(family.clone(), serial)));
+        let extended = b
+            .serial
+            .as_deref()
+            .is_some_and(|serial| extends.contains(&(family.clone(), serial)));
         let superseded_by_later_watch = b.kind == BulletinKind::Watch
-            && bulletins.iter().any(|other| {
-                other.kind == BulletinKind::Watch
-                    && other.supersedes_prior
-                    && other.message_code_family() == b.message_code_family()
-                    && other.issued_at > b.issued_at
-            });
+            && superseding_watch
+                .get(&family)
+                .is_some_and(|latest| *latest > b.issued_at);
 
         let status = if cancelled {
             ForecastStatus::Cancelled
@@ -275,8 +290,13 @@ impl Bulletin {
     /// within a family, so compare on the trailing product token.
     fn message_code_family(&self) -> String {
         match &self.message_code {
-            Some(code) if code.len() > 3 => code[3..].to_string(),
-            Some(code) => code.clone(),
+            // `get` rather than a byte slice: a non-ASCII code must not panic
+            // on a char boundary.
+            Some(code) => code
+                .get(3..)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(code)
+                .to_string(),
             None => self.product_id.clone(),
         }
     }
@@ -441,5 +461,27 @@ mod tests {
     fn a_malformed_payload_is_an_error_not_silence() {
         assert!(parse("[]").is_err());
         assert!(parse("not json").is_err());
+    }
+
+    #[test]
+    fn a_non_ascii_message_code_does_not_panic_when_resolving_statuses() {
+        // Byte 3 of "WA\u{e9}20" falls inside the two-byte "\u{e9}"; a byte slice
+        // at 3 would panic on a non-char-boundary. A cancellation referencing
+        // the serial forces the family comparison to run.
+        let warning = parse_one(
+            "TEST",
+            "2026-09-06 12:00:00.000",
+            "Space Weather Message Code: WA\u{e9}20\nSerial Number: 7\nIssue Time: 2026 Sep 06 1200 UTC\n\nWARNING: test\nValid From: 2026 Sep 06 1200 UTC\nValid To: 2026 Sep 06 1800 UTC\n",
+        )
+        .unwrap();
+        let cancel = parse_one(
+            "TEST",
+            "2026-09-06 13:00:00.000",
+            "Space Weather Message Code: WA\u{e9}20\nSerial Number: 8\nIssue Time: 2026 Sep 06 1300 UTC\n\nCANCEL WARNING: test\nCancel Serial Number: 7\n",
+        )
+        .unwrap();
+        assert_eq!(warning.message_code.as_deref(), Some("WA\u{e9}20"));
+        let recs = resolve_statuses(&[warning, cancel], at(2026, 9, 6, 13, 0));
+        assert_eq!(recs[0].status, ForecastStatus::Cancelled);
     }
 }

@@ -9,11 +9,11 @@
 //!
 //! In `serve` mode stdout carries the MCP protocol, so all diagnostics go to stderr.
 
-use rmcp::{transport::stdio, ServiceExt};
+use rmcp::{ServiceExt, transport::stdio};
 use std::path::PathBuf;
 use std::time::Duration;
 use swo_mcp::register::{self, Change};
-use swo_mcp::{ollama, SwoServer};
+use swo_mcp::{SwoServer, ollama};
 
 const USAGE: &str = "\
 usage: swo-mcp [COMMAND] [OPTIONS]
@@ -87,7 +87,7 @@ fn parse_args() -> Result<Args, String> {
                 std::process::exit(0);
             }
             other if other.starts_with('-') => {
-                return Err(format!("unknown option {other:?}\n\n{USAGE}"))
+                return Err(format!("unknown option {other:?}\n\n{USAGE}"));
             }
             _ => positional.push(arg),
         }
@@ -197,13 +197,17 @@ fn register_clients(client: Option<&str>, add: bool) -> Result<(), String> {
             }
         }
         _ if client == "claude-code" => {
-            return Err("the `claude` command was not found on your PATH".into())
+            return Err("the `claude` command was not found on your PATH".into());
         }
         _ => {}
     }
     if !found {
         println!("No MCP client found (looked for Claude Desktop and the `claude` command).");
-        println!("For any other client, add: {{ \"mcpServers\": {{ \"{}\": {{ \"command\": \"{}\" }} }} }}", register::SERVER_NAME, exe.replace('\\', "\\\\"));
+        println!(
+            "For any other client, add: {{ \"mcpServers\": {{ \"{}\": {{ \"command\": \"{}\" }} }} }}",
+            register::SERVER_NAME,
+            exe.replace('\\', "\\\\")
+        );
     }
     Ok(())
 }

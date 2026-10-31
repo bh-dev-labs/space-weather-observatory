@@ -206,10 +206,18 @@ pub fn radio_effects(scale: NoaaScale, source_ref: &str, basis: Basis) -> Vec<St
     }
     let r = format!("R{}", scale.level);
     let detail = match scale.level {
-        1 => "NOAA describes weak or minor degradation of HF radio communication on the sunlit side of Earth, with occasional loss of radio contact.",
-        2 => "NOAA describes limited blackout of HF radio communication on the sunlit side, with loss of radio contact for tens of minutes.",
-        3 => "NOAA describes a wide-area blackout of HF radio communication on the sunlit side, with loss of radio contact for about an hour.",
-        _ => "NOAA describes an HF radio blackout on most of the sunlit side of Earth, lasting for a number of hours.",
+        1 => {
+            "NOAA describes weak or minor degradation of HF radio communication on the sunlit side of Earth, with occasional loss of radio contact."
+        }
+        2 => {
+            "NOAA describes limited blackout of HF radio communication on the sunlit side, with loss of radio contact for tens of minutes."
+        }
+        3 => {
+            "NOAA describes a wide-area blackout of HF radio communication on the sunlit side, with loss of radio contact for about an hour."
+        }
+        _ => {
+            "NOAA describes an HF radio blackout on most of the sunlit side of Earth, lasting for a number of hours."
+        }
     };
     vec![statement(
         format!("{r} radio blackout"),
@@ -391,9 +399,10 @@ mod tests {
             "x",
             Basis::ProviderObservation,
         )[0];
-        assert!(st
-            .detail
-            .contains("not a health alert for people at ground level"));
+        assert!(
+            st.detail
+                .contains("not a health alert for people at ground level")
+        );
     }
 
     #[test]

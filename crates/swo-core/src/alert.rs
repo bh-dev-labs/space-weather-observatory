@@ -303,10 +303,8 @@ pub fn evaluate(
     // open episode into history rather than re-judging it under new rules.
     let settings_changed =
         memory.settings_version != 0 && memory.settings_version != settings.settings_version;
-    if settings_changed {
-        if let Some(open) = memory.open_episode.take() {
-            memory.history.push(open);
-        }
+    if settings_changed && let Some(open) = memory.open_episode.take() {
+        memory.history.push(open);
     }
     memory.settings_version = settings.settings_version;
 
@@ -503,10 +501,10 @@ fn paused(reason: PauseReason, memory: AlertMemory, coverage: Option<Coverage>) 
 
 /// Mark an episode acknowledged (dismissed). Presentation only.
 pub fn acknowledge(memory: &mut AlertMemory, episode_id: &str) {
-    if let Some(open) = memory.open_episode.as_mut() {
-        if open.id == episode_id {
-            open.acknowledged = true;
-        }
+    if let Some(open) = memory.open_episode.as_mut()
+        && open.id == episode_id
+    {
+        open.acknowledged = true;
     }
     for e in memory.history.iter_mut() {
         if e.id == episode_id {
@@ -518,10 +516,10 @@ pub fn acknowledge(memory: &mut AlertMemory, episode_id: &str) {
 /// Apply a provider correction to historical samples of an open episode
 /// without producing a new intrusive banner (spec §13B).
 pub fn apply_correction(memory: &mut AlertMemory, episode_id: &str, corrected_peak: f64) {
-    if let Some(open) = memory.open_episode.as_mut() {
-        if open.id == episode_id {
-            open.peak_speed_km_s = corrected_peak;
-        }
+    if let Some(open) = memory.open_episode.as_mut()
+        && open.id == episode_id
+    {
+        open.peak_speed_km_s = corrected_peak;
     }
     for e in memory.history.iter_mut() {
         if e.id == episode_id {

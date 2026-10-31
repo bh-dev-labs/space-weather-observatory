@@ -99,8 +99,8 @@ if ($Exe) {
     }
     $rustVersion = (rustc --version)
     if ($rustVersion -match "^rustc 1\.(\d+)") {
-        if ([int]$Matches[1] -lt 88) {
-            Write-Error "Rust 1.88 or newer is needed (found $rustVersion). Run: rustup update stable"
+        if ([int]$Matches[1] -lt 90) {
+            Write-Error "Rust 1.90 or newer is needed (found $rustVersion). Run: rustup update stable"
         }
     }
     Write-Host "ok: $rustVersion"

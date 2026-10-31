@@ -63,8 +63,8 @@ fi
 echo "==> Checking prerequisites"
 command -v cargo >/dev/null || { echo "Rust is not installed. Install it from https://rustup.rs and re-run." >&2; exit 1; }
 RUST_MINOR="$(rustc --version | sed -E 's/^rustc 1\.([0-9]+).*/\1/')"
-if [ "$RUST_MINOR" -lt 88 ]; then
-  echo "Rust 1.88 or newer is needed (found $(rustc --version)). Run: rustup update stable" >&2; exit 1
+if [ "$RUST_MINOR" -lt 90 ]; then
+  echo "Rust 1.90 or newer is needed (found $(rustc --version)). Run: rustup update stable" >&2; exit 1
 fi
 echo "ok: $(rustc --version)"
 

@@ -67,6 +67,68 @@ interface Point {
   obs: Observation;
 }
 
+/** Pre-parsed view of one series: epoch milliseconds per sample (NaN for a
+ *  sample whose time does not parse) and the contiguous runs the line renderer
+ *  draws. Built once per Series object and cached by identity, so hover,
+ *  resize and redraw never parse an ISO time string again; a new snapshot
+ *  brings new Series objects and therefore a fresh index. */
+export interface SeriesIndex {
+  times: Float64Array;
+  segments: Point[][];
+  /** Any sample is interval-valued (Kp), so the panel draws bars not a line. */
+  hasInterval: boolean;
+}
+
+const seriesIndexCache = new WeakMap<Series, SeriesIndex>();
+
+/** Epoch milliseconds for every sample of `series`, parsed once and cached. */
+export function seriesTimes(series: Series): Float64Array {
+  return seriesIndex(series).times;
+}
+
+export function seriesIndex(series: Series): SeriesIndex {
+  let idx = seriesIndexCache.get(series);
+  if (idx) return idx;
+  idx = buildSeriesIndex(series);
+  seriesIndexCache.set(series, idx);
+  return idx;
+}
+
+function buildSeriesIndex(series: Series): SeriesIndex {
+  const samples = series.samples;
+  const times = new Float64Array(samples.length);
+  let hasInterval = false;
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i]!;
+    times[i] = Date.parse(s.time);
+    if (s.time_precision === "interval") hasInterval = true;
+  }
+  // Contiguous runs, broken by missing samples and by gaps larger than
+  // 2.5 nominal cadences — the same rule the backend applies.
+  const gapMs = series.nominal_cadence_seconds * 2500;
+  const segments: Point[][] = [];
+  let current: Point[] = [];
+  let prev: number | null = null;
+  for (let i = 0; i < samples.length; i++) {
+    const obs = samples[i]!;
+    if (obs.value === null || obs.quality === "missing") {
+      if (current.length) segments.push(current);
+      current = [];
+      prev = null;
+      continue;
+    }
+    const t = times[i]!;
+    if (prev !== null && t - prev > gapMs) {
+      if (current.length) segments.push(current);
+      current = [];
+    }
+    current.push({ t, v: obs.value, obs });
+    prev = t;
+  }
+  if (current.length) segments.push(current);
+  return { times, segments, hasInterval };
+}
+
 const PADDING = { left: 76, right: 18, top: 26, bottom: 8 };
 const AXIS_HEIGHT = 26;
 
@@ -102,14 +164,21 @@ export class ChartStack {
   private onRange: (range: ChartRange) => void = () => {};
   private dragStart: number | null = null;
   private dragCurrent: number | null = null;
-  private reducedMotion = false;
   private resizeObserver: ResizeObserver | null = null;
+  /** Pending animation-frame handle, or null when no redraw is queued. */
+  private frame: number | null = null;
+  private dirty = false;
+  private destroyed = false;
 
   destroy(): void {
+    this.destroyed = true;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.onSelect = () => {};
     this.onRange = () => {};
+    if (this.frame !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(this.frame);
+    this.frame = null;
+    this.dirty = false;
   }
 
   constructor(canvas: HTMLCanvasElement) {
@@ -120,13 +189,16 @@ export class ChartStack {
     this.attachEvents();
   }
 
-  setReducedMotion(value: boolean): void {
-    this.reducedMotion = value;
-  }
+  /** The chart has no transitions or ambient motion, so there is nothing to
+   *  suppress; the hook stays so callers need not special-case the chart. */
+  setReducedMotion(_value: boolean): void {}
 
   setPanels(panels: Panel[]): void {
     this.panels = panels;
-    this.render();
+    // Parse every sample time once, up front, so the first draw and every
+    // hover after it work on numbers.
+    for (const panel of panels) for (const entry of panel.series) seriesIndex(entry.series);
+    this.scheduleRender();
   }
 
   getPanels(): Panel[] {
@@ -136,7 +208,7 @@ export class ChartStack {
   setRange(range: ChartRange): void {
     if (range.end > range.start) {
       this.range = range;
-      this.render();
+      this.scheduleRender();
     }
   }
 
@@ -146,7 +218,7 @@ export class ChartStack {
 
   setSelection(selection: ChartSelection): void {
     this.selection = selection;
-    this.render();
+    this.scheduleRender();
   }
 
   getSelection(): ChartSelection {
@@ -166,9 +238,12 @@ export class ChartStack {
   static nearest(series: Series, time: number, toleranceMs: number): Observation | null {
     let best: Observation | null = null;
     let bestDelta = Infinity;
-    for (const obs of series.samples) {
+    const times = seriesTimes(series);
+    const samples = series.samples;
+    for (let i = 0; i < samples.length; i++) {
+      const obs = samples[i]!;
       if (obs.value === null || obs.quality === "missing") continue;
-      const delta = Math.abs(new Date(obs.time).getTime() - time);
+      const delta = Math.abs(times[i]! - time);
       if (delta <= toleranceMs && delta < bestDelta) {
         best = obs;
         bestDelta = delta;
@@ -178,29 +253,10 @@ export class ChartStack {
   }
 
   /** Contiguous runs, broken by missing samples and by gaps larger than
-   *  2.5 nominal cadences — the same rule the backend applies. */
+   *  2.5 nominal cadences — the same rule the backend applies. Cached per
+   *  Series object (see `seriesIndex`). */
   static segments(series: Series): Point[][] {
-    const gapMs = series.nominal_cadence_seconds * 2500;
-    const out: Point[][] = [];
-    let current: Point[] = [];
-    let prev: number | null = null;
-    for (const obs of series.samples) {
-      if (obs.value === null || obs.quality === "missing") {
-        if (current.length) out.push(current);
-        current = [];
-        prev = null;
-        continue;
-      }
-      const t = new Date(obs.time).getTime();
-      if (prev !== null && t - prev > gapMs) {
-        if (current.length) out.push(current);
-        current = [];
-      }
-      current.push({ t, v: obs.value, obs });
-      prev = t;
-    }
-    if (current.length) out.push(current);
-    return out;
+    return seriesIndex(series).segments;
   }
 
   private x(t: number, width: number): number {
@@ -218,7 +274,28 @@ export class ChartStack {
     return this.range.start + ((px - PADDING.left) / usable) * span;
   }
 
+  /** Queue one redraw for the next animation frame. Many state changes in one
+   *  turn (range, selection and panels set together; a burst of pointermove
+   *  events) collapse into a single draw. Where no frame scheduler exists
+   *  (tests), it draws immediately. */
+  scheduleRender(): void {
+    if (this.destroyed) return;
+    if (typeof requestAnimationFrame !== "function") {
+      this.render();
+      return;
+    }
+    this.dirty = true;
+    if (this.frame !== null) return;
+    this.frame = requestAnimationFrame(() => {
+      this.frame = null;
+      if (this.dirty && !this.destroyed) this.render();
+    });
+  }
+
+  /** Draw now. Export paths call this so the bitmap is current; interactive
+   *  paths prefer `scheduleRender`. */
   render(): void {
+    this.dirty = false;
     const dpr = window.devicePixelRatio || 1;
     // Everything below draws in unscaled design units (fonts, padding, line
     // widths). The transform maps them onto the real canvas, so on a large
@@ -361,7 +438,7 @@ export class ChartStack {
     }
 
     for (const entry of panel.series) {
-      if (panel.scale === "kp" || entry.series.samples.some((s) => s.time_precision === "interval")) {
+      if (panel.scale === "kp" || seriesIndex(entry.series).hasInterval) {
         this.drawIntervals(ctx, entry, yOf, plotBottom, width);
       } else {
         this.drawLine(ctx, entry, yOf, width);
@@ -415,9 +492,12 @@ export class ChartStack {
   ): void {
     ctx.save();
     ctx.fillStyle = entry.colour;
-    for (const obs of entry.series.samples) {
+    const times = seriesTimes(entry.series);
+    const samples = entry.series.samples;
+    for (let i = 0; i < samples.length; i++) {
+      const obs = samples[i]!;
       if (obs.value === null || obs.quality === "missing") continue;
-      const t0 = new Date(obs.time).getTime();
+      const t0 = times[i]!;
       const t1 = t0 + (obs.interval_seconds ?? entry.series.nominal_cadence_seconds) * 1000;
       if (t1 < this.range.start || t0 > this.range.end) continue;
       const bar = clipBar(this.x(t0, width), this.x(t1, width), width);
@@ -440,10 +520,13 @@ export class ChartStack {
       max = Math.max(max, v);
     };
     for (const entry of panel.series) {
-      for (const obs of entry.series.samples) {
-        if (obs.value === null || obs.quality === "missing") continue;
-        const t = new Date(obs.time).getTime();
+      const times = seriesTimes(entry.series);
+      const samples = entry.series.samples;
+      for (let i = 0; i < samples.length; i++) {
+        const t = times[i]!;
         if (t < range.start || t > range.end) continue;
+        const obs = samples[i]!;
+        if (obs.value === null || obs.quality === "missing") continue;
         consider(obs.value);
       }
     }
@@ -567,12 +650,12 @@ export class ChartStack {
       if (this.dragStart !== null) this.dragCurrent = this.hover;
       // Pointer movement updates the crosshair only. It does not change the
       // selection and is never announced to assistive technology.
-      this.render();
+      this.scheduleRender();
     });
 
     this.canvas.addEventListener("pointerleave", () => {
       this.hover = null;
-      this.render();
+      this.scheduleRender();
     });
 
     this.canvas.addEventListener("pointerdown", (e) => {
@@ -597,7 +680,7 @@ export class ChartStack {
         this.selection = { time: t, pinned: true };
         this.onSelect(this.getSelection());
       }
-      this.render();
+      this.scheduleRender();
     });
 
     this.canvas.addEventListener("keydown", (e) => {
@@ -640,15 +723,13 @@ export class ChartStack {
       if (handled) {
         e.preventDefault();
         this.onSelect(this.getSelection());
-        this.render();
+        this.scheduleRender();
       }
     });
 
     const observer = new ResizeObserver(() => {
-      // Resizing re-renders immediately; there is no animation to respect here,
-      // but honour reduced motion for any future transition.
-      if (!this.reducedMotion) this.render();
-      else this.render();
+      // A resize redraws on the next frame; there is no animation to respect.
+      this.scheduleRender();
     });
     this.resizeObserver = observer;
     observer.observe(this.canvas);
@@ -663,6 +744,8 @@ export function renderChartExport(
   stack: ChartStack,
   meta: { title: string; sources: string[]; status: string; units: string[] },
 ): HTMLCanvasElement {
+  // A redraw may still be queued for the next frame; copy a current bitmap.
+  stack.render();
   const src = stack.canvas;
   const headerLines = [
     meta.title,
@@ -844,7 +927,7 @@ function renderPanelSvg(
   }
 
   for (const entry of panel.series) {
-    if (panel.scale === "kp" || entry.series.samples.some((s) => s.time_precision === "interval")) {
+    if (panel.scale === "kp" || seriesIndex(entry.series).hasInterval) {
       parts.push(renderIntervalsSvg(entry, yOf, plotBottom, width, range));
     } else {
       parts.push(renderLineSvg(entry, yOf, width, range));
@@ -891,9 +974,12 @@ function renderIntervalsSvg(
   range: ChartRange,
 ): string {
   const parts: string[] = [];
-  for (const obs of entry.series.samples) {
+  const times = seriesTimes(entry.series);
+  const samples = entry.series.samples;
+  for (let i = 0; i < samples.length; i++) {
+    const obs = samples[i]!;
     if (obs.value === null || obs.quality === "missing") continue;
-    const t0 = new Date(obs.time).getTime();
+    const t0 = times[i]!;
     const t1 = t0 + (obs.interval_seconds ?? entry.series.nominal_cadence_seconds) * 1000;
     if (t1 < range.start || t0 > range.end) continue;
     const bar = clipBar(xOf(t0, range, width), xOf(t1, range, width), width);

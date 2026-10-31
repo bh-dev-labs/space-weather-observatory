@@ -3,7 +3,7 @@
  *  One selected time and one interval are shared by every view (spec §5).
  *  Live monitoring time is deliberately *not* part of the selection: moving
  *  the crosshair inspects history and never retargets the alert detector. */
-import type { AlertView, Dashboard, Lesson, Settings, SourceEntry, SunImage } from "./types";
+import type { AlertView, Dashboard, Lesson, ProductStatus, Settings, SourceEntry, SunImage } from "./types";
 
 export type ViewName = "observatory" | "aurora" | "learn" | "sources";
 
@@ -121,9 +121,28 @@ export class Store {
  *  taking a maximum across them would place "now" ahead of any real
  *  measurement. The result is also capped at the assembly time so the dataset
  *  clock can never run ahead of the snapshot it came from. */
-export function datasetNow(state: AppState): number {
+export function datasetNow(state: Pick<AppState, "dashboard">): number {
   const d = state.dashboard;
   if (!d) return Date.now();
+  return datasetNowFor(d);
+}
+
+/** Memoised per Dashboard object: a render asks for the dataset clock several
+ *  times (readings, statuses, timeline, detail, banner) and each poll hands
+ *  over a fresh object, so identity is the natural cache key. The value
+ *  depends only on the dashboard's own contents, never on the wall clock. */
+const datasetNowCache = new WeakMap<Dashboard, number>();
+
+export function datasetNowFor(d: Dashboard): number {
+  const cached = datasetNowCache.get(d);
+  if (cached !== undefined) return cached;
+  const value = computeDatasetNow(d);
+  datasetNowCache.set(d, value);
+  return value;
+}
+
+/** The uncached computation; exported for tests. */
+export function computeDatasetNow(d: Dashboard): number {
   const assembled = new Date(d.assembled_at).getTime();
   let latest = 0;
   for (const series of Object.values(d.series)) {
@@ -137,4 +156,30 @@ export function datasetNow(state: AppState): number {
   }
   if (!latest) return assembled;
   return Math.min(latest, assembled);
+}
+
+/** The parts of an assembled dashboard that depend on the backend's wall clock
+ *  rather than on the payload bytes: freshness statuses, bulletin status and
+ *  validity, and which Kp intervals have started. */
+export function wallClockDependentDiffer(a: Dashboard, b: Dashboard): boolean {
+  if (statusesDiffer(a.statuses, b.statuses)) return true;
+  if (a.kp.length !== b.kp.length) return true;
+  if (a.bulletins.length !== b.bulletins.length) return true;
+  for (let i = 0; i < a.bulletins.length; i++) {
+    const x = a.bulletins[i]!;
+    const y = b.bulletins[i]!;
+    if (x.status !== y.status || x.valid_to !== y.valid_to || x.serial !== y.serial) return true;
+  }
+  return false;
+}
+
+function statusesDiffer(a: ProductStatus[], b: ProductStatus[]): boolean {
+  if (a.length !== b.length) return true;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (x.product !== y.product || x.state !== y.state || x.message !== y.message ||
+      x.last_success !== y.last_success || x.last_sample_time !== y.last_sample_time) return true;
+  }
+  return false;
 }

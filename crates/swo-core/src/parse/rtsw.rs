@@ -10,7 +10,7 @@
 //! not a constant: it is carried through as provenance and never baked into a
 //! product name (spec §4).
 
-use super::{is_sentinel, parse_swpc_time, ParseError};
+use super::{ParseError, is_sentinel, parse_swpc_time};
 use crate::model::{Observation, Quality};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -269,10 +269,11 @@ mod tests {
     fn instrument_provenance_is_attached_to_every_sample() {
         let streams = parse_wind(WIND).unwrap();
         for s in &streams {
-            assert!(s
-                .speed_km_s
-                .iter()
-                .all(|o| o.instrument.as_deref() == Some(s.spacecraft.as_str())));
+            assert!(
+                s.speed_km_s
+                    .iter()
+                    .all(|o| o.instrument.as_deref() == Some(s.spacecraft.as_str()))
+            );
         }
     }
 

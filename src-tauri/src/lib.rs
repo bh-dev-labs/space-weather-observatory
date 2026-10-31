@@ -21,8 +21,23 @@ use tokio::sync::RwLock;
 
 use crate::providers::{Fetcher, Product};
 use crate::settings::Settings;
-use crate::snapshot::{Dashboard, Mode, Payloads};
+use crate::snapshot::{Mode, Payloads, SharedDashboard};
 use crate::store::Store;
+
+/// Width of the clock bucket a cached live dashboard is valid for. Staleness
+/// and bulletin validity depend on `now`, so a cached assembly may be reused
+/// only within the same bucket. The UI polls once a minute and asks for the
+/// alert evaluation right after, so this collapses each poll to one assembly.
+const DASHBOARD_CACHE_BUCKET_SECONDS: i64 = 60;
+
+/// The last assembled live dashboard and the inputs it was built from.
+struct CachedDashboard {
+    /// Hash of every live payload hash, in product order.
+    fingerprint: String,
+    /// `now`, bucketed to `DASHBOARD_CACHE_BUCKET_SECONDS`.
+    bucket: i64,
+    dashboard: SharedDashboard,
+}
 
 /// Everything the running application holds.
 pub struct AppState {
@@ -38,6 +53,10 @@ pub struct AppState {
     /// Replay/demo state, kept strictly separate from live state so a replay
     /// can never overwrite live episode history (spec §13B).
     pub replay: RwLock<Option<ReplaySession>>,
+    /// Assembled live dashboard, reused while the live payloads and the clock
+    /// bucket are unchanged. Assembly parses several megabytes of provider
+    /// JSON, and the UI reads the dashboard several times per poll.
+    dashboard_cache: std::sync::Mutex<Option<CachedDashboard>>,
 }
 
 pub struct ReplaySession {
@@ -55,10 +74,7 @@ impl AppState {
         let settings = Settings::load(&config_dir);
         let memory = store.load_alert_memory().unwrap_or_default();
         // Bound the cache on startup, before anything is added to it.
-        let _ = store.enforce_limits(
-            settings.snapshot_retention,
-            settings.cache_limit_mb * 1024 * 1024,
-        );
+        let _ = store.enforce_limits(settings.snapshot_retention, settings.cache_limit_bytes());
         Ok(Self {
             config_dir,
             data_dir,
@@ -68,6 +84,7 @@ impl AppState {
             live: RwLock::new(Payloads::new()),
             alert_memory: RwLock::new(memory),
             replay: RwLock::new(None),
+            dashboard_cache: std::sync::Mutex::new(None),
         })
     }
 
@@ -101,32 +118,72 @@ impl AppState {
         }
     }
 
-    pub async fn dashboard(&self) -> Dashboard {
+    pub async fn dashboard(&self) -> SharedDashboard {
         let now = Utc::now();
         if let Some(session) = self.replay.read().await.as_ref() {
-            // Replay and demo are evaluated at the dataset's own time. Using the
-            // wall clock would make every stored product read as hours stale and
-            // would date a frozen snapshot against today.
-            let dataset_now = session
-                .payloads
-                .values()
-                .map(|s| s.retrieved_at)
-                .max()
-                .unwrap_or(now);
-            return snapshot::assemble(
-                session.mode,
-                &session.payloads,
-                dataset_now,
-                session.label.clone(),
-            );
+            return Self::replay_dashboard(session, now);
         }
-        let live = self.live.read().await;
-        let id = live
+        self.live_dashboard(now).await
+    }
+
+    /// Assemble a replay or demo session. Not cached: sessions are short-lived
+    /// and a session's payloads never change while it is open.
+    pub fn replay_dashboard(
+        session: &ReplaySession,
+        now: chrono::DateTime<Utc>,
+    ) -> SharedDashboard {
+        // Replay and demo are evaluated at the dataset's own time. Using the
+        // wall clock would make every stored product read as hours stale and
+        // would date a frozen snapshot against today.
+        let dataset_now = session
+            .payloads
             .values()
-            .map(|s| s.sha256.as_str())
-            .collect::<Vec<_>>()
-            .join("");
-        snapshot::assemble(Mode::Live, &live, now, store::sha256_hex(&id))
+            .map(|s| s.retrieved_at)
+            .max()
+            .unwrap_or(now);
+        snapshot::assemble(
+            session.mode,
+            &session.payloads,
+            dataset_now,
+            session.label.clone(),
+        )
+        .into()
+    }
+
+    /// The live dashboard, from the cache when the live payloads and clock
+    /// bucket match. Does not touch `replay`, so callers holding that lock may
+    /// use it.
+    pub async fn live_dashboard(&self, now: chrono::DateTime<Utc>) -> SharedDashboard {
+        let bucket = now.timestamp().div_euclid(DASHBOARD_CACHE_BUCKET_SECONDS);
+        let live = self.live.read().await;
+        let fingerprint = store::sha256_hex(
+            &live
+                .values()
+                .map(|s| s.sha256.as_str())
+                .collect::<Vec<_>>()
+                .join(""),
+        );
+        if let Some(cached) = self.dashboard_cache.lock().unwrap().as_ref()
+            && cached.fingerprint == fingerprint
+            && cached.bucket == bucket
+        {
+            return cached.dashboard.clone();
+        }
+        let dashboard: SharedDashboard =
+            snapshot::assemble(Mode::Live, &live, now, fingerprint.clone()).into();
+        drop(live);
+        *self.dashboard_cache.lock().unwrap() = Some(CachedDashboard {
+            fingerprint,
+            bucket,
+            dashboard: dashboard.clone(),
+        });
+        dashboard
+    }
+
+    /// Drop the cached live dashboard. The fingerprint already catches payload
+    /// changes; this is for callers that know the cache is no longer wanted.
+    pub fn invalidate_dashboard_cache(&self) {
+        *self.dashboard_cache.lock().unwrap() = None;
     }
 }
 

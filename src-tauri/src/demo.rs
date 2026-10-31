@@ -19,11 +19,10 @@ use swo_core::alert::speed_observation;
 use swo_core::model::Observation;
 
 use crate::providers::Product;
-use crate::store::{sha256_hex, Snapshot as StoredSnapshot};
+use crate::store::{Snapshot as StoredSnapshot, sha256_hex};
 
 /// Attribution shown wherever the frozen dataset is used.
-pub const ATTRIBUTION: &str =
-    "Frozen demonstration dataset: NOAA Space Weather Prediction Center products captured 2026-09-06T18:04Z. \
+pub const ATTRIBUTION: &str = "Frozen demonstration dataset: NOAA Space Weather Prediction Center products captured 2026-09-06T18:04Z. \
      U.S. Government work, not subject to domestic copyright.";
 
 /// The instant the frozen dataset was captured.
@@ -180,18 +179,32 @@ pub fn alert_scenarios() -> Vec<AlertScenario> {
             "Sustained crossing: above the threshold for forty minutes",
             "Detector qualifies an episode after the persistence window and shows one banner.",
             n,
-            |m| Some(if m >= 45 { 560.0 + (m - 45) as f64 } else { 430.0 }),
+            |m| {
+                Some(if m >= 45 {
+                    560.0 + (m - 45) as f64
+                } else {
+                    430.0
+                })
+            },
         ),
         scenario(
             "hysteresis",
             "Fluctuating inside the hysteresis band",
             "A qualified episode stays active while readings sit between 475 and 500 km/s.",
             n,
-            |m| Some(match m {
-                0..=30 => 430.0,
-                31..=60 => 560.0,
-                _ => if m % 2 == 0 { 480.0 } else { 495.0 },
-            }),
+            |m| {
+                Some(match m {
+                    0..=30 => 430.0,
+                    31..=60 => 560.0,
+                    _ => {
+                        if m % 2 == 0 {
+                            480.0
+                        } else {
+                            495.0
+                        }
+                    }
+                })
+            },
         ),
         scenario(
             "outage",
@@ -209,13 +222,15 @@ pub fn alert_scenarios() -> Vec<AlertScenario> {
             "Clearance and a second crossing",
             "The episode clears on evidence, then a new crossing opens a distinct episode.",
             160,
-            |m| Some(match m {
-                0..=20 => 430.0,
-                21..=60 => 580.0,
-                61..=90 => 440.0,
-                91..=120 => 430.0,
-                _ => 610.0,
-            }),
+            |m| {
+                Some(match m {
+                    0..=20 => 430.0,
+                    21..=60 => 580.0,
+                    61..=90 => 440.0,
+                    91..=120 => 430.0,
+                    _ => 610.0,
+                })
+            },
         ),
     ]
 }
@@ -224,7 +239,7 @@ pub fn alert_scenarios() -> Vec<AlertScenario> {
 mod tests {
     use super::*;
     use swo_core::alert::{
-        evaluate, AlertMemory, AlertSettings, AlertState, PauseReason, SourceIdentity,
+        AlertMemory, AlertSettings, AlertState, PauseReason, SourceIdentity, evaluate,
     };
 
     fn src() -> SourceIdentity {

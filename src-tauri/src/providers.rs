@@ -2,8 +2,12 @@
 //!
 //! Rules implemented here:
 //! - Outbound hosts are restricted to an allow-list; the UI cannot ask for an
-//!   arbitrary URL.
-//! - Every request has a bounded timeout and a documented poll cadence.
+//!   arbitrary URL. The same rule is applied to every redirect hop, and the
+//!   client refuses plain HTTP everywhere, so a provider redirect cannot lead
+//!   the application off the allow-list or downgrade the connection.
+//! - Every request has a bounded timeout and a documented poll cadence, and
+//!   response bodies are read under a size cap so a misbehaving provider cannot
+//!   exhaust memory.
 //! - Concurrent requests for the same product are coalesced.
 //! - Failures preserve last-known-good data and back off; retries are not
 //!   attempted aggressively while offline.
@@ -22,6 +26,17 @@ pub const ALLOWED_HOSTS: [&str; 3] = [
     "api.helioviewer.org",
     "sdo.gsfc.nasa.gov",
 ];
+
+/// Most redirect hops followed for one request. Providers occasionally move a
+/// product once; a longer chain is not something this application expects.
+pub const MAX_REDIRECTS: usize = 5;
+
+/// Largest text/JSON product body accepted. The biggest real product (the
+/// OVATION aurora grid) is a few megabytes; this leaves generous headroom.
+pub const MAX_TEXT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Largest image body accepted. A 768×768 Helioviewer frame is well under 1 MiB.
+pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
 pub const USER_AGENT: &str = concat!(
     "SpaceWeatherObservatory/",
@@ -162,6 +177,8 @@ pub enum FetchError {
     Status(u16),
     #[error("response was not valid UTF-8 text")]
     Encoding,
+    #[error("response exceeded the {limit}-byte limit")]
+    TooLarge { limit: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -213,6 +230,11 @@ impl Fetcher {
             // hold a refresh open indefinitely.
             .timeout(std::time::Duration::from_secs(30))
             .connect_timeout(std::time::Duration::from_secs(10))
+            // Refuse plain HTTP outright, and apply the allow-list to every
+            // redirect hop: the default policy would follow up to ten hops to
+            // any host and any scheme.
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::custom(redirect_policy))
             .build()
             .map_err(|e| FetchError::Transport(e.to_string()))?;
         Ok(Self {
@@ -272,11 +294,12 @@ impl Fetcher {
         if !resp.status().is_success() {
             return Err(FetchError::Status(resp.status().as_u16()));
         }
-        resp.text().await.map_err(|_| FetchError::Encoding)
+        read_text(resp, MAX_TEXT_BYTES).await
     }
 
     /// Fetch an arbitrary allow-listed URL (used for imagery, whose URL is
     /// constructed from provider metadata rather than being a fixed product).
+    /// The body is capped at [`MAX_IMAGE_BYTES`].
     pub async fn fetch_bytes(&self, url: &str) -> Result<Vec<u8>, FetchError> {
         check_host(url)?;
         let resp = self
@@ -288,12 +311,10 @@ impl Fetcher {
         if !resp.status().is_success() {
             return Err(FetchError::Status(resp.status().as_u16()));
         }
-        resp.bytes()
-            .await
-            .map(|b| b.to_vec())
-            .map_err(|_| FetchError::Encoding)
+        read_body(resp, MAX_IMAGE_BYTES).await
     }
 
+    /// Fetch an allow-listed URL as UTF-8 text, capped at [`MAX_TEXT_BYTES`].
     pub async fn fetch_text(&self, url: &str) -> Result<String, FetchError> {
         check_host(url)?;
         let resp = self
@@ -305,7 +326,79 @@ impl Fetcher {
         if !resp.status().is_success() {
             return Err(FetchError::Status(resp.status().as_u16()));
         }
-        resp.text().await.map_err(|_| FetchError::Encoding)
+        read_text(resp, MAX_TEXT_BYTES).await
+    }
+}
+
+/// Decide whether one redirect hop may be followed. The next URL must be HTTPS
+/// and on the allow-list, exactly as the original request had to be, and the
+/// chain must stay short. Anything else fails the request rather than silently
+/// returning the 3xx, so a bad redirect surfaces as a fetch error.
+fn redirect_policy(attempt: reqwest::redirect::Attempt) -> reqwest::redirect::Action {
+    // `previous()` includes the original URL, so its length is the number of
+    // hops taken so far plus one.
+    if attempt.previous().len() > MAX_REDIRECTS {
+        return attempt.error(format!("more than {MAX_REDIRECTS} redirects"));
+    }
+    let next = attempt.url();
+    if !redirect_target_allowed(next) {
+        let reason = FetchError::HostNotAllowed(next.host_str().unwrap_or("").to_string());
+        return attempt.error(format!("redirect refused: {reason}"));
+    }
+    attempt.follow()
+}
+
+/// The allow-list rule applied to an already-parsed URL (redirect targets).
+/// Mirrors [`check_host`]: HTTPS only, no userinfo (no provider needs
+/// credentials, and `evil.com@allowed.host` is a classic confusion), and the
+/// host itself on the allow-list.
+fn redirect_target_allowed(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str().is_some_and(host_allowed)
+}
+
+/// Whether a bare host name (no port, no userinfo) is on the allow-list.
+fn host_allowed(host: &str) -> bool {
+    ALLOWED_HOSTS.contains(&host)
+}
+
+/// Read a response body into memory, refusing to exceed `limit` bytes. The
+/// declared `Content-Length` is checked first so an oversized body is refused
+/// before any of it is downloaded; chunked or lying responses are caught while
+/// streaming.
+async fn read_body(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, FetchError> {
+    if resp.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(FetchError::TooLarge { limit });
+    }
+    let capacity = resp.content_length().map_or(0, |n| n as usize);
+    let mut buf = Vec::with_capacity(capacity.min(limit));
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| FetchError::Transport(e.to_string()))?
+    {
+        push_within_limit(&mut buf, &chunk, limit)?;
+    }
+    Ok(buf)
+}
+
+async fn read_text(resp: reqwest::Response, limit: usize) -> Result<String, FetchError> {
+    let bytes = read_body(resp, limit).await?;
+    String::from_utf8(bytes).map_err(|_| FetchError::Encoding)
+}
+
+/// Append `chunk` to `buf` unless doing so would take the total past `limit`.
+/// The arithmetic is done on lengths, not by growing first, so a huge chunk
+/// never allocates before being refused.
+fn push_within_limit(buf: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<(), FetchError> {
+    match buf.len().checked_add(chunk.len()) {
+        Some(total) if total <= limit => {
+            buf.extend_from_slice(chunk);
+            Ok(())
+        }
+        _ => Err(FetchError::TooLarge { limit }),
     }
 }
 
@@ -321,7 +414,7 @@ pub fn check_host(url: &str) -> Result<(), FetchError> {
         return Err(FetchError::HostNotAllowed(host.to_string()));
     }
     let bare = host.split(':').next().unwrap_or("");
-    if ALLOWED_HOSTS.contains(&bare) {
+    if host_allowed(bare) {
         Ok(())
     } else {
         Err(FetchError::HostNotAllowed(bare.to_string()))
@@ -414,5 +507,50 @@ mod tests {
     #[test]
     fn the_user_agent_identifies_the_application() {
         assert!(USER_AGENT.starts_with("SpaceWeatherObservatory/"));
+    }
+
+    #[test]
+    fn redirect_targets_follow_the_same_rules_as_direct_requests() {
+        let url = |s: &str| reqwest::Url::parse(s).unwrap();
+        assert!(redirect_target_allowed(&url(
+            "https://services.swpc.noaa.gov/products/alerts.json"
+        )));
+        assert!(redirect_target_allowed(&url(
+            "https://sdo.gsfc.nasa.gov:443/assets/img/latest/x.jpg"
+        )));
+        assert!(
+            !redirect_target_allowed(&url("http://services.swpc.noaa.gov/x")),
+            "a redirect must not downgrade to plain http"
+        );
+        assert!(!redirect_target_allowed(&url("https://example.com/x")));
+        assert!(!redirect_target_allowed(&url(
+            "https://evil.com@services.swpc.noaa.gov/x"
+        )));
+        assert!(!redirect_target_allowed(&url(
+            "https://services.swpc.noaa.gov.evil.com/x"
+        )));
+        assert!(!redirect_target_allowed(&url("file:///etc/passwd")));
+    }
+
+    #[test]
+    fn body_limit_is_enforced_while_accumulating_chunks() {
+        let limit = 10;
+        let mut buf = Vec::new();
+        push_within_limit(&mut buf, b"12345", limit).unwrap();
+        push_within_limit(&mut buf, b"67890", limit).unwrap();
+        assert_eq!(buf.len(), limit, "exactly the limit is accepted");
+        let err = push_within_limit(&mut buf, b"x", limit).unwrap_err();
+        assert!(matches!(err, FetchError::TooLarge { limit: 10 }));
+        assert_eq!(buf.len(), limit, "a refused chunk is not appended");
+
+        let mut fresh = Vec::new();
+        assert!(
+            matches!(
+                push_within_limit(&mut fresh, &[0u8; 11], limit),
+                Err(FetchError::TooLarge { .. })
+            ),
+            "a single oversized chunk is refused outright"
+        );
+        assert!(fresh.is_empty());
     }
 }

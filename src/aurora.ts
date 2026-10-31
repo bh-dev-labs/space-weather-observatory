@@ -165,25 +165,11 @@ function drawHemisphere(canvas: HTMLCanvasElement, grid: AuroraGrid, hemisphere:
   // Coastlines on top.
   ctx.strokeStyle = "rgba(190,205,230,0.55)";
   ctx.lineWidth = 0.8;
-  for (const ring of getLandRings()) {
-    let started = false;
-    ctx.beginPath();
-    for (const [lon, lat] of ring) {
-      const p = project(lon!, lat!, hemisphere, cx, cy, radius);
-      if (!p) {
-        if (started) ctx.stroke();
-        ctx.beginPath();
-        started = false;
-        continue;
-      }
-      if (!started) {
-        ctx.moveTo(p[0], p[1]);
-        started = true;
-      } else {
-        ctx.lineTo(p[0], p[1]);
-      }
-    }
-    if (started) ctx.stroke();
+  const coast = coastlinePath(hemisphere, w, h);
+  if (coast) {
+    ctx.stroke(coast);
+  } else {
+    traceCoastlines(ctx, hemisphere, cx, cy, radius);
   }
 
   // Outline and pole marker.
@@ -201,6 +187,58 @@ function drawHemisphere(canvas: HTMLCanvasElement, grid: AuroraGrid, hemisphere:
   ctx.fillText(hemisphere === "north" ? "90° N" : "90° S", cx, cy - 8);
   ctx.fillText("0°", cx, cy - radius - 3);
   ctx.fillText("180°", cx, cy + radius + 11);
+}
+
+/** Projected coastlines, cached per hemisphere and canvas size in design
+ *  units. Projecting every Natural Earth ring point is the dominant cost of a
+ *  hemisphere draw; the result only changes when the canvas does. */
+const coastlineCache = new Map<string, Path2D>();
+const COASTLINE_CACHE_LIMIT = 8;
+
+function coastlinePath(hemisphere: Hemisphere, w: number, h: number): Path2D | null {
+  if (typeof Path2D === "undefined") return null;
+  const key = `${hemisphere}:${w}:${h}`;
+  const cached = coastlineCache.get(key);
+  if (cached) return cached;
+  const path = new Path2D();
+  traceCoastlines(path, hemisphere, w / 2, h / 2, Math.min(w, h) / 2 - 14);
+  if (coastlineCache.size >= COASTLINE_CACHE_LIMIT) coastlineCache.clear();
+  coastlineCache.set(key, path);
+  return path;
+}
+
+/** Walk every land ring, lifting the pen where a ring leaves the hemisphere so
+ *  nothing is folded across the equator. Draws into a Path2D (cached) or, where
+ *  Path2D is unavailable, straight onto the context one stroke per run. */
+function traceCoastlines(
+  target: Path2D | CanvasRenderingContext2D,
+  hemisphere: Hemisphere,
+  cx: number,
+  cy: number,
+  radius: number,
+): void {
+  // Path2D and a 2D context share the path API; a context also strokes.
+  const direct = "stroke" in target ? (target as CanvasRenderingContext2D) : null;
+  for (const ring of getLandRings()) {
+    let started = false;
+    direct?.beginPath();
+    for (const [lon, lat] of ring) {
+      const p = project(lon!, lat!, hemisphere, cx, cy, radius);
+      if (!p) {
+        if (started && direct) direct.stroke();
+        direct?.beginPath();
+        started = false;
+        continue;
+      }
+      if (!started) {
+        target.moveTo(p[0], p[1]);
+        started = true;
+      } else {
+        target.lineTo(p[0], p[1]);
+      }
+    }
+    if (started && direct) direct.stroke();
+  }
 }
 
 /** Text fallback used when canvas rendering is unavailable. */
@@ -251,6 +289,8 @@ export function renderAuroraView(state: AppState): HTMLElement {
     "viewing conditions matter and are not included. The product's lead time varies between issues; the value " +
     "shown above is the one this issue states."));
 
+  // One grid read serves both hemispheres: the 65k-cell grid crosses IPC once.
+  const gridRequest = ipc.getAuroraGrid();
   for (const hemisphere of ["north", "south"] as Hemisphere[]) {
     const canvas = el("canvas", {
       role: "img",
@@ -263,7 +303,7 @@ export function renderAuroraView(state: AppState): HTMLElement {
     );
     panes.append(pane);
 
-    void ipc.getAuroraGrid()
+    void gridRequest
       .then((grid) => {
         try {
           drawHemisphere(canvas, grid, hemisphere);

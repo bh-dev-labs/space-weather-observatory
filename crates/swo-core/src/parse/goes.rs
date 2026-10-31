@@ -5,7 +5,7 @@
 //! `instrument-sources.json` records which satellite is primary/secondary for
 //! each instrument, and that assignment changes over time.
 
-use super::{is_sentinel, parse_swpc_time, ParseError};
+use super::{ParseError, is_sentinel, parse_swpc_time};
 use crate::flare::XrayBand;
 use crate::model::{Observation, Quality};
 use serde::Deserialize;
@@ -158,10 +158,11 @@ mod tests {
         let ch = parse_xrays(XRAYS).unwrap();
         let long = long_band(&ch).unwrap();
         assert!(long.satellite.starts_with("GOES-"));
-        assert!(long
-            .flux_w_m2
-            .iter()
-            .all(|o| o.instrument.as_deref() == Some(long.satellite.as_str())));
+        assert!(
+            long.flux_w_m2
+                .iter()
+                .all(|o| o.instrument.as_deref() == Some(long.satellite.as_str()))
+        );
     }
 
     #[test]

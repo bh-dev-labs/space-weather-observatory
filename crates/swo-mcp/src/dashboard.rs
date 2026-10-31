@@ -7,7 +7,7 @@
 //! the G/R/S domains are never merged into one score, a missing product is
 //! reported as missing (never as "quiet"), and nothing is extrapolated.
 
-use crate::{rfc3339, snapshot_at, Snapshot};
+use crate::{Snapshot, rfc3339, snapshot_at};
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::Connection;
 use schemars::JsonSchema;
@@ -727,22 +727,22 @@ pub fn build_with_statements(conn: &Connection, now: DateTime<Utc>) -> (Dashboar
     if aurora.is_none() {
         statements.push(interpret::unavailable("Aurora forecast"));
     }
-    if let Some(w) = &solar_wind {
-        if let Some(speed) = w.speed_km_s.latest {
-            // As in the app: a Bz sample is paired with the speed only when the two
-            // are within three cadences of each other; otherwise Bz is "unavailable".
-            let time = |m: &Measure| {
-                m.latest_time
-                    .as_deref()
-                    .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-            };
-            let paired = match (time(&w.speed_km_s), time(&w.bz_gsm_nt)) {
-                (Some(a), Some(b)) => (a - b).abs() <= Duration::seconds(rtsw::CADENCE_SECONDS * 3),
-                _ => false,
-            };
-            let bz = w.bz_gsm_nt.latest.filter(|_| paired);
-            statements.push(interpret::solar_wind_speed_note(speed, bz, "rtsw_wind_1m"));
-        }
+    if let Some(w) = &solar_wind
+        && let Some(speed) = w.speed_km_s.latest
+    {
+        // As in the app: a Bz sample is paired with the speed only when the two
+        // are within three cadences of each other; otherwise Bz is "unavailable".
+        let time = |m: &Measure| {
+            m.latest_time
+                .as_deref()
+                .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        };
+        let paired = match (time(&w.speed_km_s), time(&w.bz_gsm_nt)) {
+            (Some(a), Some(b)) => (a - b).abs() <= Duration::seconds(rtsw::CADENCE_SECONDS * 3),
+            _ => false,
+        };
+        let bz = w.bz_gsm_nt.latest.filter(|_| paired);
+        statements.push(interpret::solar_wind_speed_note(speed, bz, "rtsw_wind_1m"));
     }
 
     // The 1-minute solar wind is the fastest-moving product, so its retrieval
@@ -761,7 +761,13 @@ pub fn build_with_statements(conn: &Connection, now: DateTime<Utc>) -> (Dashboar
 
     let dashboard = Dashboard {
         now: rfc3339(now),
-        data_fingerprint: format!("{:x}", b.hasher.finalize())[..16].to_string(),
+        data_fingerprint: b
+            .hasher
+            .finalize()
+            .iter()
+            .take(8)
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
         oldest_retrieval_age_minutes: b.oldest,
         realtime_retrieval_age_minutes: age,
         stale_data_warning,

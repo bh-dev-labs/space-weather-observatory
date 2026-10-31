@@ -13,25 +13,28 @@ use swo_core::model::Series;
 use swo_core::parse::ovation::AuroraGrid;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::AppState;
 use crate::demo::{self, AlertScenario};
 use crate::imagery::{self, Passband, SunImage};
 use crate::providers::Product;
 use crate::settings::Settings;
-use crate::snapshot::{Dashboard, Mode};
-use crate::AppState;
+use crate::snapshot::{Mode, SharedDashboard};
 
 type CmdResult<T> = Result<T, String>;
 
 // --- Dashboard ---------------------------------------------------------------
 
 #[tauri::command]
-pub async fn get_dashboard(state: State<'_, AppState>) -> CmdResult<Dashboard> {
+pub async fn get_dashboard(state: State<'_, AppState>) -> CmdResult<SharedDashboard> {
     Ok(state.dashboard().await)
 }
 
 /// Refresh one product, or all of them when `product` is `None`.
 #[tauri::command]
-pub async fn refresh(state: State<'_, AppState>, product: Option<String>) -> CmdResult<Dashboard> {
+pub async fn refresh(
+    state: State<'_, AppState>,
+    product: Option<String>,
+) -> CmdResult<SharedDashboard> {
     match product {
         Some(key) => {
             let p = Product::ALL
@@ -64,17 +67,31 @@ pub async fn refresh_product(state: &AppState, product: Product) -> bool {
     let Ok(outcome) = state.fetcher.fetch(product, now).await else {
         return false;
     };
-    let stored = {
-        let store = state.store.lock().await;
-        store.put_snapshot(
-            product.key(),
-            product.url(),
-            outcome.retrieved_at,
-            &outcome.body,
-        )
-    };
-    let Ok(snapshot) = stored else {
-        return false;
+    store_outcome(state, product, outcome.retrieved_at, outcome.body)
+        .await
+        .is_some()
+}
+
+/// Persist a fetched body, promote it to the live set when it is not older
+/// than what is there, and trim the cache if the database grew. Returns `None`
+/// when the store rejected the write, otherwise whether a new row was added.
+///
+/// The SQLite work runs on a blocking thread: the store is a synchronous
+/// connection and a retention pass can delete and compact many pages.
+pub async fn store_outcome(
+    state: &AppState,
+    product: Product,
+    retrieved_at: DateTime<Utc>,
+    body: String,
+) -> Option<bool> {
+    let (snapshot, inserted) = {
+        let store = state.store.clone().lock_owned().await;
+        let key = product.key();
+        let url = product.url();
+        tokio::task::spawn_blocking(move || store.insert_snapshot(key, url, retrieved_at, &body))
+            .await
+            .ok()?
+            .ok()?
     };
     {
         let mut live = state.live.write().await;
@@ -84,27 +101,25 @@ pub async fn refresh_product(state: &AppState, product: Product) -> bool {
         {
             live.insert(product.key().to_string(), snapshot);
         }
-        drop(live);
-        let settings = state.settings.read().await;
-        let store = state.store.lock().await;
-        let _ = store.enforce_limits(
-            settings.snapshot_retention,
-            settings.cache_limit_mb.saturating_mul(1024 * 1024),
-        );
     }
-    true
+    // Retention is only worth running when a row was actually added. A fetch
+    // that returned identical bytes changes nothing in the database.
+    if inserted {
+        let (keep, limit) = {
+            let settings = state.settings.read().await;
+            (settings.snapshot_retention, settings.cache_limit_bytes())
+        };
+        let store = state.store.clone().lock_owned().await;
+        let _ = tokio::task::spawn_blocking(move || store.enforce_limits(keep, limit)).await;
+    }
+    Some(inserted)
 }
 
 pub async fn refresh_all(state: &AppState) {
+    // Each product trims the cache after it is stored; nothing is left to do.
     for product in Product::ALL {
         refresh_product(state, product).await;
     }
-    let settings = state.settings.read().await;
-    let store = state.store.lock().await;
-    let _ = store.enforce_limits(
-        settings.snapshot_retention,
-        settings.cache_limit_mb * 1024 * 1024,
-    );
 }
 
 /// Background polling at each product's own documented cadence.
@@ -159,17 +174,25 @@ pub async fn save_settings(
     mut settings: Settings,
 ) -> CmdResult<Settings> {
     settings.alert.validate().map_err(describe)?;
+    settings.validate_limits()?;
     let previous = state.settings.read().await.clone();
     // A changed alert configuration bumps the version, which resets the pending
     // evaluation window and stamps future episodes with the new configuration.
     if previous.alert != settings.alert {
         settings.alert.settings_version = previous.alert.settings_version.saturating_add(1);
     }
-    settings
-        .save(&state.config_dir)
-        .map_err(|e| e.to_string())?;
+    persist_settings(&state, &settings).await?;
     *state.settings.write().await = settings.clone();
     Ok(settings)
+}
+
+/// Write settings to disk off the async runtime.
+async fn persist_settings(state: &AppState, settings: &Settings) -> CmdResult<()> {
+    let (settings, dir) = (settings.clone(), state.config_dir.clone());
+    tokio::task::spawn_blocking(move || settings.save(&dir))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -180,9 +203,7 @@ pub async fn reset_alert_settings(state: State<'_, AppState>) -> CmdResult<Setti
         settings_version: version,
         ..AlertSettings::default()
     };
-    settings
-        .save(&state.config_dir)
-        .map_err(|e| e.to_string())?;
+    persist_settings(&state, &settings).await?;
     *state.settings.write().await = settings.clone();
     Ok(settings)
 }
@@ -219,30 +240,24 @@ async fn evaluate_alert_state(state: &AppState) -> CmdResult<AlertView> {
     // Keep the session stable throughout evaluation, including its memory update.
     let mut replay = state.replay.write().await;
     let wall_now = Utc::now();
-    let dashboard = if let Some(session) = replay.as_ref() {
-        let at = session
-            .payloads
-            .values()
-            .map(|s| s.retrieved_at)
-            .max()
-            .unwrap_or(wall_now);
-        crate::snapshot::assemble(session.mode, &session.payloads, at, session.label.clone())
-    } else {
-        crate::snapshot::assemble(
-            Mode::Live,
-            &*state.live.read().await,
-            wall_now,
-            String::new(),
-        )
+    // Live evaluation reads the cached dashboard the UI was just given, rather
+    // than parsing every payload again; the detector runs at the wall clock.
+    // Replay runs at the dataset's own time, which is what it was assembled at.
+    let (dashboard, now) = match replay.as_ref() {
+        Some(session) => {
+            let d = AppState::replay_dashboard(session, wall_now);
+            let at = d.assembled_at;
+            (d, at)
+        }
+        None => (state.live_dashboard(wall_now).await, wall_now),
     };
-    let now = dashboard.assembled_at;
 
     let speed_key = "noaa-swpc:rtsw_wind_1m:proton_speed";
-    let samples = dashboard
+    let samples: &[swo_core::model::Observation] = dashboard
         .series
         .get(speed_key)
-        .map(|s| s.samples.clone())
-        .unwrap_or_default();
+        .map(|s| s.samples.as_slice())
+        .unwrap_or(&[]);
 
     let source = alert::SourceIdentity {
         product: Product::SolarWindPlasma.key().into(),
@@ -260,16 +275,21 @@ async fn evaluate_alert_state(state: &AppState) -> CmdResult<AlertView> {
         .unwrap_or(true);
 
     let evaluation = if let Some(session) = replay.as_mut() {
-        let at = now;
-        let e = alert::evaluate(&samples, &settings, &session.memory, &source, at);
-        session.memory = e.memory.clone();
+        let e = alert::evaluate(samples, &settings, &session.memory, &source, now);
+        if session.memory != e.memory {
+            session.memory = e.memory.clone();
+        }
         e
     } else {
         let mut memory = state.alert_memory.write().await;
-        let e = alert::evaluate(&samples, &settings, &memory, &source, now);
-        *memory = e.memory.clone();
-        let store = state.store.lock().await;
-        let _ = store.save_alert_memory(&e.memory);
+        let e = alert::evaluate(samples, &settings, &memory, &source, now);
+        // Persist only on change: a quiet feed evaluates to the same memory
+        // every minute, and rewriting it would be a disk write per poll.
+        if *memory != e.memory {
+            *memory = e.memory.clone();
+            let store = state.store.lock().await;
+            let _ = store.save_alert_memory(&e.memory);
+        }
         e
     };
 
@@ -344,11 +364,13 @@ pub async fn evaluate_scenario(
 
 #[tauri::command]
 pub async fn get_aurora_grid(state: State<'_, AppState>) -> CmdResult<AuroraGrid> {
-    let payloads = match state.replay.read().await.as_ref() {
-        Some(session) => session.payloads.clone(),
-        None => state.live.read().await.clone(),
+    // Parse under the read guard: cloning every live payload to read one of
+    // them would copy several megabytes per aurora view.
+    let grid = match state.replay.read().await.as_ref() {
+        Some(session) => crate::snapshot::aurora_grid(&session.payloads),
+        None => crate::snapshot::aurora_grid(&*state.live.read().await),
     };
-    crate::snapshot::aurora_grid(&payloads).ok_or_else(|| "aurora product unavailable".to_string())
+    grid.ok_or_else(|| "aurora product unavailable".to_string())
 }
 
 /// Fetch current solar imagery. `at` selects the requested instant explicitly,
@@ -362,8 +384,15 @@ pub async fn get_sun_images(
     let requested = at.unwrap_or(now);
     let mut out = Vec::new();
     let mut errors = Vec::new();
-    for passband in Passband::ALL {
-        match imagery::fetch_image(&state.fetcher, passband, requested, now).await {
+    // The passbands are independent requests; fetch them together.
+    let results = futures_util::future::join_all(
+        Passband::ALL
+            .iter()
+            .map(|&p| imagery::fetch_image(&state.fetcher, p, requested, now)),
+    )
+    .await;
+    for (passband, result) in Passband::ALL.iter().zip(results) {
+        match result {
             Ok(img) => out.push(img),
             Err(e) => errors.push(format!("{}: {e}", passband.label())),
         }
@@ -374,8 +403,11 @@ pub async fn get_sun_images(
     Ok(out)
 }
 
+/// How many sequence frames are requested from the imagery provider at once.
+const SEQUENCE_FETCH_CONCURRENCY: usize = 4;
+
 /// Fetch a short backward-looking sequence of frames for one passband, for
-/// play/pause animation. Frames are fetched one at a time at explicit,
+/// play/pause animation. Frames are fetched in small batches at explicit,
 /// evenly-spaced instants ending at `at` (or now) — never the live-refreshing
 /// "latest" frame mid-sequence, so playback cannot show two different moments
 /// under the same requested instant. `frames` and `step_minutes` are clamped
@@ -392,10 +424,21 @@ pub async fn get_sun_image_sequence(
     let end = at.unwrap_or(now);
     let mut out = Vec::new();
     let mut errors = Vec::new();
-    for instant in imagery::sequence_instants(end, frames, step_minutes) {
-        match imagery::fetch_image(&state.fetcher, passband, instant, now).await {
-            Ok(img) => out.push(img),
-            Err(e) => errors.push(format!("{instant}: {e}")),
+    // Frames are independent, so fetch a few at a time (in order) rather than
+    // one after another; the small batch keeps the load on the provider polite.
+    let instants = imagery::sequence_instants(end, frames, step_minutes);
+    for batch in instants.chunks(SEQUENCE_FETCH_CONCURRENCY) {
+        let results = futures_util::future::join_all(
+            batch
+                .iter()
+                .map(|&instant| imagery::fetch_image(&state.fetcher, passband, instant, now)),
+        )
+        .await;
+        for (instant, result) in batch.iter().zip(results) {
+            match result {
+                Ok(img) => out.push(img),
+                Err(e) => errors.push(format!("{instant}: {e}")),
+            }
         }
     }
     // Helioviewer's nearest-frame lookup can resolve adjacent requested
@@ -449,16 +492,19 @@ pub async fn list_snapshots(
 pub async fn enter_replay(
     state: State<'_, AppState>,
     snapshot_ids: Vec<i64>,
-) -> CmdResult<Dashboard> {
-    let mut payloads = crate::snapshot::Payloads::new();
-    {
-        let store = state.store.lock().await;
+) -> CmdResult<SharedDashboard> {
+    let store = state.store.clone().lock_owned().await;
+    let payloads = tokio::task::spawn_blocking(move || {
+        let mut payloads = crate::snapshot::Payloads::new();
         for id in snapshot_ids {
             if let Ok(Some(s)) = store.snapshot_by_id(id) {
                 payloads.insert(s.product.clone(), s);
             }
         }
-    }
+        payloads
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     if payloads.is_empty() {
         return Err("no stored snapshots matched the requested replay".into());
     }
@@ -478,7 +524,7 @@ pub async fn enter_replay(
 }
 
 #[tauri::command]
-pub async fn enter_demo(state: State<'_, AppState>) -> CmdResult<Dashboard> {
+pub async fn enter_demo(state: State<'_, AppState>) -> CmdResult<SharedDashboard> {
     *state.replay.write().await = Some(crate::ReplaySession {
         mode: Mode::Demo,
         payloads: demo::payloads(),
@@ -489,7 +535,7 @@ pub async fn enter_demo(state: State<'_, AppState>) -> CmdResult<Dashboard> {
 }
 
 #[tauri::command]
-pub async fn exit_replay(state: State<'_, AppState>) -> CmdResult<Dashboard> {
+pub async fn exit_replay(state: State<'_, AppState>) -> CmdResult<SharedDashboard> {
     // Live episode history was never touched, so returning to now needs no
     // reconciliation beyond dropping the replay session.
     *state.replay.write().await = None;
@@ -571,29 +617,81 @@ pub async fn export_series(
 
 /// Write export contents to a path the user chose in a native save dialog.
 ///
-/// The path is validated before use: it must be absolute, must not contain a
-/// parent traversal, and must carry an expected extension.
+/// Why the path crosses IPC at all: the save dialog runs in the webview's
+/// process via the dialog plugin, so the chosen path is only known to the
+/// frontend, and the backend cannot tell a dialog result from a string the
+/// page made up. The path is therefore treated as untrusted and validated
+/// before use (see [`validated_export_path`]): it must be absolute, must not
+/// contain a parent traversal, must carry an expected extension, must not
+/// point into the application's own configuration or data directories, and
+/// may only replace an existing regular file.
 #[tauri::command]
-pub async fn write_export(path: String, contents: String) -> CmdResult<String> {
-    let path = validated_export_path(&path, &["csv", "json", "svg"])?;
-    std::fs::write(&path, contents).map_err(|e| e.to_string())?;
-    Ok(path.display().to_string())
+pub async fn write_export(
+    state: State<'_, AppState>,
+    path: String,
+    contents: String,
+) -> CmdResult<String> {
+    write_export_to(&protected_dirs(&state), path, contents).await
 }
 
 /// Write a binary export (PNG) supplied as base64, to a dialog-chosen path.
 /// Same path validation as `write_export`.
 #[tauri::command]
-pub async fn write_export_binary(path: String, base64_contents: String) -> CmdResult<String> {
+pub async fn write_export_binary(
+    state: State<'_, AppState>,
+    path: String,
+    base64_contents: String,
+) -> CmdResult<String> {
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(base64_contents.as_bytes())
         .map_err(|e| format!("export payload was not valid base64: {e}"))?;
-    let path = validated_export_path(&path, &["png", "svg"])?;
-    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    write_export_bytes_to(&protected_dirs(&state), path, bytes, &["png", "svg"]).await
+}
+
+/// Directories an export must never be written into: the application's own
+/// settings and cache. Writing there could replace `settings.json` or the
+/// SQLite file with webview-supplied bytes.
+fn protected_dirs(state: &AppState) -> Vec<PathBuf> {
+    vec![state.config_dir.clone(), state.data_dir.clone()]
+}
+
+async fn write_export_to(
+    protected: &[PathBuf],
+    path: String,
+    contents: String,
+) -> CmdResult<String> {
+    write_export_bytes_to(
+        protected,
+        path,
+        contents.into_bytes(),
+        &["csv", "json", "svg"],
+    )
+    .await
+}
+
+/// Validate, then write on a blocking thread so a slow disk (or a network
+/// volume chosen in the dialog) never stalls the async runtime.
+async fn write_export_bytes_to(
+    protected: &[PathBuf],
+    path: String,
+    bytes: Vec<u8>,
+    extensions: &[&str],
+) -> CmdResult<String> {
+    let path = validated_export_path(&path, extensions, protected)?;
+    let written = path.clone();
+    tokio::task::spawn_blocking(move || std::fs::write(&written, bytes))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
     Ok(path.display().to_string())
 }
 
-fn validated_export_path(path: &str, extensions: &[&str]) -> CmdResult<PathBuf> {
+fn validated_export_path(
+    path: &str,
+    extensions: &[&str],
+    protected: &[PathBuf],
+) -> CmdResult<PathBuf> {
     let path = PathBuf::from(path);
     if !path.is_absolute() {
         return Err("export path must be absolute".into());
@@ -614,6 +712,26 @@ fn validated_export_path(path: &str, extensions: &[&str]) -> CmdResult<PathBuf> 
             "export must be saved as one of: {}",
             extensions.join(", ")
         ));
+    }
+    // Compare resolved paths so a symlink into a protected directory is caught
+    // too. The file itself may not exist yet, so resolve its parent.
+    let resolved_parent = path
+        .parent()
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()))
+        .unwrap_or_else(|| path.clone());
+    for dir in protected {
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        if path.starts_with(&dir) || resolved_parent.starts_with(&dir) {
+            return Err("exports cannot be written into the application's own folders".into());
+        }
+    }
+    // Only ever create a file or replace a plain file. Never follow a symlink
+    // and never try to replace a directory or device.
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return Err("export path must be a regular file".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("export path cannot be used: {e}")),
     }
     Ok(path)
 }
@@ -672,19 +790,39 @@ fn product_page(p: Product) -> Option<String> {
 
 fn product_description(p: Product) -> &'static str {
     match p {
-        Product::SolarWindPlasma => "Upstream solar-wind plasma: speed, density and temperature, 1-minute cadence, per spacecraft stream.",
-        Product::SolarWindMag => "Upstream interplanetary magnetic field: |B| and Bz in GSM and GSE, 1-minute cadence.",
+        Product::SolarWindPlasma => {
+            "Upstream solar-wind plasma: speed, density and temperature, 1-minute cadence, per spacecraft stream."
+        }
+        Product::SolarWindMag => {
+            "Upstream interplanetary magnetic field: |B| and Bz in GSM and GSE, 1-minute cadence."
+        }
         Product::GoesXray => "GOES X-ray flux in both documented passbands, 1-minute cadence.",
-        Product::GoesInstrumentSources => "Which GOES satellite is primary and secondary for each instrument.",
+        Product::GoesInstrumentSources => {
+            "Which GOES satellite is primary and secondary for each instrument."
+        }
         Product::PlanetaryKp => "NOAA estimated planetary K-index, 3-hour intervals.",
-        Product::PlanetaryKpForecast => "Planetary Kp with observed, estimated and predicted intervals separated.",
-        Product::NoaaScales => "Current and forecast NOAA G, R and S scale status and published probabilities.",
-        Product::Alerts => "SWPC alerts, watches and warnings with issuance, validity, cancellation and supersession.",
+        Product::PlanetaryKpForecast => {
+            "Planetary Kp with observed, estimated and predicted intervals separated."
+        }
+        Product::NoaaScales => {
+            "Current and forecast NOAA G, R and S scale status and published probabilities."
+        }
+        Product::Alerts => {
+            "SWPC alerts, watches and warnings with issuance, validity, cancellation and supersession."
+        }
         Product::Aurora => "OVATION aurora model grid with its own observation and forecast times.",
-        Product::ThreeDayForecast => "NOAA 3-day forecast: Kp breakdown, radio and radiation outlook.",
-        Product::ThreeDayGeomagForecast => "NOAA 3-day geomagnetic forecast: Ap, probabilities and Kp breakdown.",
-        Product::SolarCycleObserved => "Solar Cycle 25 observed monthly sunspot number and F10.7 radio flux.",
-        Product::SolarCyclePredicted => "Official consensus panel prediction for Solar Cycle 25, with its stated expected range.",
+        Product::ThreeDayForecast => {
+            "NOAA 3-day forecast: Kp breakdown, radio and radiation outlook."
+        }
+        Product::ThreeDayGeomagForecast => {
+            "NOAA 3-day geomagnetic forecast: Ap, probabilities and Kp breakdown."
+        }
+        Product::SolarCycleObserved => {
+            "Solar Cycle 25 observed monthly sunspot number and F10.7 radio flux."
+        }
+        Product::SolarCyclePredicted => {
+            "Official consensus panel prediction for Solar Cycle 25, with its stated expected range."
+        }
     }
 }
 
@@ -743,7 +881,7 @@ pub async fn cache_status(state: State<'_, AppState>) -> CmdResult<CacheStatus> 
     let store = state.store.lock().await;
     Ok(CacheStatus {
         size_bytes: store.size_bytes().map_err(|e| e.to_string())?,
-        limit_bytes: settings.cache_limit_mb * 1024 * 1024,
+        limit_bytes: settings.cache_limit_bytes(),
         snapshot_count: store.snapshot_count().map_err(|e| e.to_string())?,
         data_dir: state.data_dir.display().to_string(),
         config_dir: state.config_dir.display().to_string(),
@@ -753,10 +891,11 @@ pub async fn cache_status(state: State<'_, AppState>) -> CmdResult<CacheStatus> 
 /// Explicit user-initiated cleanup: trims snapshots to the retention setting.
 #[tauri::command]
 pub async fn clear_cache(state: State<'_, AppState>) -> CmdResult<CacheStatus> {
-    {
-        let store = state.store.lock().await;
-        store.enforce_limits(1, 0).map_err(|e| e.to_string())?;
-    }
+    let store = state.store.clone().lock_owned().await;
+    tokio::task::spawn_blocking(move || store.enforce_limits(1, 0))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
     cache_status(state).await
 }
 
@@ -791,28 +930,159 @@ mod tests {
 
     #[tokio::test]
     async fn write_export_rejects_paths_the_ui_should_not_be_able_to_reach() {
-        assert!(write_export("relative/file.csv".into(), "x".into())
-            .await
-            .is_err());
-        assert!(write_export("/tmp/../etc/passwd".into(), "x".into())
-            .await
-            .is_err());
-        assert!(write_export("/tmp/swo-test-export.sh".into(), "x".into())
-            .await
-            .is_err());
-        assert!(write_export("/tmp/swo-test-export".into(), "x".into())
-            .await
-            .is_err());
+        let none: Vec<PathBuf> = Vec::new();
+        assert!(
+            write_export_to(&none, "relative/file.csv".into(), "x".into())
+                .await
+                .is_err()
+        );
+        assert!(
+            write_export_to(&none, "/tmp/../etc/passwd".into(), "x".into())
+                .await
+                .is_err()
+        );
+        assert!(
+            write_export_to(&none, "/tmp/swo-test-export.sh".into(), "x".into())
+                .await
+                .is_err()
+        );
+        assert!(
+            write_export_to(&none, "/tmp/swo-test-export".into(), "x".into())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
     async fn write_export_accepts_a_plausible_chosen_path() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("series.csv");
-        let written = write_export(path.display().to_string(), "a,b\n1,2\n".into())
+        let written = write_export_to(&[], path.display().to_string(), "a,b\n1,2\n".into())
             .await
             .unwrap();
         assert_eq!(std::fs::read_to_string(written).unwrap(), "a,b\n1,2\n");
+    }
+
+    #[tokio::test]
+    async fn write_export_refuses_the_applications_own_folders_and_non_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(data.join("cache")).unwrap();
+        let protected = vec![config.clone(), data.clone()];
+
+        let into_config = config.join("settings.json");
+        assert!(
+            write_export_to(&protected, into_config.display().to_string(), "{}".into())
+                .await
+                .is_err(),
+            "settings must not be replaceable through export"
+        );
+        let into_cache = data.join("cache").join("observatory.json");
+        assert!(
+            write_export_to(&protected, into_cache.display().to_string(), "{}".into())
+                .await
+                .is_err()
+        );
+
+        // A symlink that points into a protected folder is resolved and refused.
+        // (Creating symlinks needs no privilege on Unix only; Windows CI skips it.)
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&config, &link).unwrap();
+            let via_link = link.join("settings.json");
+            assert!(
+                write_export_to(&protected, via_link.display().to_string(), "{}".into())
+                    .await
+                    .is_err()
+            );
+        }
+
+        // An existing directory or symlink at the target is never replaced.
+        let as_dir = dir.path().join("taken.csv");
+        std::fs::create_dir(&as_dir).unwrap();
+        assert!(
+            write_export_to(&protected, as_dir.display().to_string(), "x".into())
+                .await
+                .is_err()
+        );
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("target.csv");
+            std::fs::write(&target, "orig").unwrap();
+            let file_link = dir.path().join("alias.csv");
+            std::os::unix::fs::symlink(&target, &file_link).unwrap();
+            assert!(
+                write_export_to(&protected, file_link.display().to_string(), "x".into())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "orig");
+        }
+
+        // An ordinary sibling path, new or existing regular file, still works.
+        let fine = dir.path().join("export.csv");
+        write_export_to(&protected, fine.display().to_string(), "a".into())
+            .await
+            .unwrap();
+        write_export_to(&protected, fine.display().to_string(), "b".into())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&fine).unwrap(), "b");
+    }
+
+    #[tokio::test]
+    async fn storing_identical_bytes_does_not_grow_the_cache_or_rerun_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path().join("config"), dir.path().join("data")).unwrap();
+        let t0 = Utc::now();
+        let first = store_outcome(&state, Product::Alerts, t0, "[]".into()).await;
+        assert_eq!(first, Some(true), "a new payload is inserted");
+        let again = store_outcome(
+            &state,
+            Product::Alerts,
+            t0 + Duration::minutes(5),
+            "[]".into(),
+        )
+        .await;
+        assert_eq!(
+            again,
+            Some(false),
+            "identical bytes insert nothing, so retention is skipped"
+        );
+        let store = state.store.lock().await;
+        assert_eq!(store.snapshot_count().unwrap(), 1);
+        drop(store);
+        assert!(state.live.read().await.contains_key(Product::Alerts.key()));
+    }
+
+    #[tokio::test]
+    async fn the_live_dashboard_is_cached_until_the_payloads_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path().join("config"), dir.path().join("data")).unwrap();
+        let now = Utc::now();
+        store_outcome(&state, Product::Alerts, now, "[]".into()).await;
+        let a = state.live_dashboard(now).await;
+        let b = state.live_dashboard(now).await;
+        assert!(
+            std::sync::Arc::ptr_eq(&a.0, &b.0),
+            "same payloads and clock bucket reuse the assembly"
+        );
+        store_outcome(&state, Product::Alerts, now, "[{}]".into()).await;
+        let c = state.live_dashboard(now).await;
+        assert!(
+            !std::sync::Arc::ptr_eq(&a.0, &c.0),
+            "a changed payload invalidates the cache"
+        );
+        let later = now + Duration::minutes(2);
+        let d = state.live_dashboard(later).await;
+        assert!(
+            !std::sync::Arc::ptr_eq(&c.0, &d.0),
+            "a new clock bucket re-evaluates staleness"
+        );
+        assert_eq!(d.assembled_at, later);
     }
 
     #[test]

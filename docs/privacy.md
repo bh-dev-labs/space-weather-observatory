@@ -7,7 +7,9 @@ refuses any other host before a request is made (`src-tauri/src/providers.rs`, `
 - `api.helioviewer.org` — NASA SDO/AIA imagery and its acquisition metadata.
 - `sdo.gsfc.nasa.gov` — reserved for SDO imagery; not currently requested.
 
-Each request carries a `User-Agent: SpaceWeatherObservatory/<version> (local desktop
+Redirects are followed only to another allowed host over HTTPS, and response bodies are
+capped in size, so a misbehaving upstream cannot send the application elsewhere or exhaust
+memory. Each request carries a `User-Agent: SpaceWeatherObservatory/<version> (local desktop
 application; contact via repository)` header and nothing else that identifies you. No
 cookies are stored. Requests happen at fixed per-product cadences (see `docs/sources.md`),
 only while the application is open. The webview itself makes **no** network requests: the
@@ -33,3 +35,7 @@ or connecting an MCP client that uses a hosted model, sends those readings there
 writes are saved in `reports/` beside the cache. See `docs/local-llm-quickstart.md`.
 
 **Exports** are written only to a path you choose in the native save dialog.
+
+**Links** opened from the interface are limited by the Tauri capability
+(`src-tauri/capabilities/default.json`) to the documented provider sites and this
+repository; the webview cannot open arbitrary URLs.

@@ -1,6 +1,6 @@
 /** The Observatory view: readings strip, "What this means for you", the
  *  synchronized chart stack and the detail/status side panel. */
-import { ChartStack, type Panel, xrayTickLabel } from "./chart";
+import { ChartStack, type Panel, seriesTimes, xrayTickLabel } from "./chart";
 import { append, button, el } from "./dom";
 import {
   bzOrientation, fmtAge, fmtDuration, fmtFlux, fmtInZone, fmtUtc, fmtWithUnit, fluxClass, NO_VALUE,
@@ -28,9 +28,12 @@ function lastAccepted(series: Series | undefined): Observation | null {
 function latestIntervalStartedBy(series: Series | undefined, now: number): Observation | null {
   if (!series) return null;
   let best: Observation | null = null;
-  for (const s of series.samples) {
+  const times = seriesTimes(series);
+  const samples = series.samples;
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i]!;
     if (s.value === null || s.quality === "missing") continue;
-    if (new Date(s.time).getTime() <= now) best = s;
+    if (times[i]! <= now) best = s;
   }
   return best;
 }
@@ -90,15 +93,26 @@ function sparkline(series: Series | undefined, colour: string, windowMs = 3 * 36
     if (!ctx || !series) return;
     ctx.setTransform(dpr * scale, 0, 0, dpr * scale, 0, 0);
     ctx.clearRect(0, 0, w, h);
-    const end = series.samples.length ? new Date(series.samples[series.samples.length - 1]!.time).getTime() : Date.now();
+    const times = seriesTimes(series);
+    const samples = series.samples;
+    const end = samples.length ? times[samples.length - 1]! : Date.now();
     const start = end - windowMs;
-    const points = series.samples
-      .filter((s) => s.value !== null && s.quality !== "missing")
-      .map((s) => ({ t: new Date(s.time).getTime(), v: s.value as number }))
-      .filter((p) => p.t >= start);
+    // Samples are time-ordered, so the window is the tail of the array: walk
+    // back from the newest sample and stop at the first one before `start`.
+    const points: { t: number; v: number }[] = [];
+    let min = Infinity;
+    let max = -Infinity;
+    for (let i = samples.length - 1; i >= 0; i--) {
+      const t = times[i]!;
+      if (t < start) break;
+      const s = samples[i]!;
+      if (s.value === null || s.quality === "missing") continue;
+      points.push({ t, v: s.value });
+      if (s.value < min) min = s.value;
+      if (s.value > max) max = s.value;
+    }
     if (points.length < 2) return;
-    const min = Math.min(...points.map((p) => p.v));
-    const max = Math.max(...points.map((p) => p.v));
+    points.reverse();
     ctx.strokeStyle = colour;
     ctx.lineWidth = 1.25;
     ctx.beginPath();

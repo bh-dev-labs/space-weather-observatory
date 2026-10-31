@@ -8,7 +8,7 @@
 use chrono::{DateTime, Duration, Utc};
 use std::time::Instant;
 use swo_core::aggregate::downsample_minmax;
-use swo_core::alert::{evaluate, AlertMemory, AlertSettings, SourceIdentity};
+use swo_core::alert::{AlertMemory, AlertSettings, SourceIdentity, evaluate};
 use swo_core::model::*;
 use swo_core::timeline::{default_gap_tolerance, default_tolerance, nearest_within, segments};
 

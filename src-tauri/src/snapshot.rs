@@ -76,6 +76,31 @@ pub struct AuroraMeta {
 /// Raw payloads keyed by product key, as stored.
 pub type Payloads = BTreeMap<String, StoredSnapshot>;
 
+/// A dashboard shared between the cache and its readers. Serializes exactly
+/// like [`Dashboard`], so the webview sees no difference; it exists only so a
+/// cached assembly can be handed out without cloning every series.
+#[derive(Debug, Clone)]
+pub struct SharedDashboard(pub std::sync::Arc<Dashboard>);
+
+impl Serialize for SharedDashboard {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl std::ops::Deref for SharedDashboard {
+    type Target = Dashboard;
+    fn deref(&self) -> &Dashboard {
+        &self.0
+    }
+}
+
+impl From<Dashboard> for SharedDashboard {
+    fn from(d: Dashboard) -> Self {
+        Self(std::sync::Arc::new(d))
+    }
+}
+
 /// Newest accepted sample time in a raw list.
 ///
 /// Provider payloads are not guaranteed to be sorted — the RTSW products
@@ -90,7 +115,7 @@ fn newest_sample(samples: &[Observation]) -> Option<DateTime<Utc>> {
 }
 
 #[allow(clippy::too_many_arguments)] // one call site per product; a struct here
-                                     // would only move the same fields around
+// would only move the same fields around
 fn series_of(
     product: &str,
     measurement: &str,
@@ -317,12 +342,12 @@ pub fn assemble(
             Err(e) => kp_err = Some(e.to_string()),
         }
     }
-    if kp_values.is_empty() {
-        if let Some(stored) = payloads.get(Product::PlanetaryKp.key()) {
-            match kp::parse_kp(&stored.payload) {
-                Ok(v) => kp_values = v,
-                Err(e) => kp_err = Some(e.to_string()),
-            }
+    if kp_values.is_empty()
+        && let Some(stored) = payloads.get(Product::PlanetaryKp.key())
+    {
+        match kp::parse_kp(&stored.payload) {
+            Ok(v) => kp_values = v,
+            Err(e) => kp_err = Some(e.to_string()),
         }
     }
     // Estimated/observed intervals become a chartable series; forecast
@@ -809,14 +834,16 @@ mod tests {
         let d = assemble(Mode::Live, &payloads, capture_time(), "t".into());
         let s = d.statuses.iter().find(|s| s.product == "alerts").unwrap();
         assert_eq!(s.state, FeedState::Unavailable);
-        assert!(d
-            .statements
-            .iter()
-            .any(|st| st.headline.contains("unavailable")));
-        assert!(!d
-            .statements
-            .iter()
-            .any(|st| st.headline.to_lowercase().contains("all quiet")));
+        assert!(
+            d.statements
+                .iter()
+                .any(|st| st.headline.contains("unavailable"))
+        );
+        assert!(
+            !d.statements
+                .iter()
+                .any(|st| st.headline.to_lowercase().contains("all quiet"))
+        );
     }
 
     #[test]
@@ -918,6 +945,15 @@ mod tests {
         );
         let s = d.statuses.iter().find(|s| s.product == "alerts").unwrap();
         assert_eq!(s.state, FeedState::Ok);
+    }
+
+    #[test]
+    fn a_shared_dashboard_serializes_exactly_like_the_dashboard() {
+        let p = fixture_payloads(capture_time());
+        let d = assemble(Mode::Live, &p, capture_time(), "t".into());
+        let plain = serde_json::to_string(&d).unwrap();
+        let shared = serde_json::to_string(&SharedDashboard::from(d)).unwrap();
+        assert_eq!(plain, shared, "the IPC shape must not change");
     }
 
     #[test]

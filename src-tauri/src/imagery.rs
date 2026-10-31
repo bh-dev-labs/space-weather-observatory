@@ -6,6 +6,7 @@
 //! presents a current image as historical or vice versa, and never animates
 //! different wavelengths as successive moments.
 
+use base64::Engine;
 use chrono::{DateTime, Duration, NaiveDateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -99,6 +100,25 @@ fn parse_provider_date(raw: &str) -> Option<DateTime<Utc>> {
         .map(|n| Utc.from_utc_datetime(&n))
 }
 
+/// Longest provider image id accepted. Helioviewer ids are decimal integers
+/// (currently nine digits); u64 needs at most twenty.
+const MAX_IMAGE_ID_LEN: usize = 20;
+
+/// Helioviewer image ids are decimal integers. The id is interpolated into the
+/// download URL, so anything else — path separators, `&`, `#`, an `@` — is
+/// refused rather than encoded, since no legitimate id ever contains it.
+fn validate_image_id(id: &str) -> Result<&str, FetchError> {
+    let ok =
+        !id.is_empty() && id.len() <= MAX_IMAGE_ID_LEN && id.bytes().all(|b| b.is_ascii_digit());
+    if ok {
+        Ok(id)
+    } else {
+        Err(FetchError::Transport(format!(
+            "unexpected Helioviewer image id {id:?}"
+        )))
+    }
+}
+
 /// Fetch the frame closest to `at` for one passband.
 ///
 /// `at` is an explicit request time. Callers pass the wall clock for live
@@ -124,7 +144,7 @@ pub async fn fetch_image(
 
     let image_url = format!(
         "{API_BASE}/downloadImage/?id={}&scale=8&x0=0&y0=0&width=768&height=768&display=true&watermark=true",
-        meta.id
+        validate_image_id(&meta.id)?
     );
     let bytes = fetcher.fetch_bytes(&image_url).await?;
     let mime = if bytes.starts_with(&[0xFF, 0xD8]) {
@@ -142,7 +162,7 @@ pub async fn fetch_image(
         provider_image_id: meta.id,
         credit: CREDIT.to_string(),
         source_url: image_url,
-        data_uri: format!("data:{mime};base64,{}", base64(&bytes)),
+        data_uri: format!("data:{mime};base64,{}", base64_encode(&bytes)),
         false_colour: true,
     })
 }
@@ -152,44 +172,34 @@ pub async fn fetch_image(
 pub const MIN_SEQUENCE_FRAMES: u32 = 2;
 pub const MAX_SEQUENCE_FRAMES: u32 = 12;
 pub const MIN_SEQUENCE_STEP_MINUTES: i64 = 10;
+/// One day between frames is the widest spacing that still shows a sequence
+/// rather than unrelated snapshots; it also keeps the arithmetic far from
+/// overflow for any `end` the UI can request.
+pub const MAX_SEQUENCE_STEP_MINUTES: i64 = 1440;
 
 /// The explicit instants a sequence request resolves to, oldest first ending
 /// at `end`. Kept separate from the network call so the spacing rule is
 /// testable without a fetcher.
+///
+/// `frames` and `step_minutes` come from the webview and are clamped, not
+/// trusted. Every subtraction is checked: an instant that cannot be
+/// represented is skipped rather than allowed to panic the command.
 pub fn sequence_instants(end: DateTime<Utc>, frames: u32, step_minutes: i64) -> Vec<DateTime<Utc>> {
     let frames = frames.clamp(MIN_SEQUENCE_FRAMES, MAX_SEQUENCE_FRAMES);
-    let step_minutes = step_minutes.max(MIN_SEQUENCE_STEP_MINUTES);
+    let step_minutes = step_minutes.clamp(MIN_SEQUENCE_STEP_MINUTES, MAX_SEQUENCE_STEP_MINUTES);
     (0..frames)
         .rev()
-        .map(|i| end - Duration::minutes(step_minutes * i64::from(i)))
+        .filter_map(|i| {
+            let minutes = step_minutes.checked_mul(i64::from(i))?;
+            let offset = Duration::try_minutes(minutes)?;
+            end.checked_sub_signed(offset)
+        })
         .collect()
 }
 
-/// Minimal base64 encoder: avoids a dependency for one small use.
-fn base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        out.push(TABLE[(n >> 18) as usize & 63] as char);
-        out.push(TABLE[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
+/// Standard (padded) base64, for the `data:` URI handed to the webview.
+fn base64_encode(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 #[cfg(test)]
@@ -220,13 +230,27 @@ mod tests {
     }
 
     #[test]
-    fn base64_matches_known_vectors() {
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foo"), "Zm9v");
-        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
-        assert_eq!(base64(&[0xFF, 0xD8, 0xFF]), "/9j/");
+    fn data_uri_encoding_is_standard_padded_base64() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode(&[0xFF, 0xD8, 0xFF]), "/9j/");
+    }
+
+    #[test]
+    fn provider_image_ids_must_be_plain_decimal_integers() {
+        assert_eq!(validate_image_id("123456789").unwrap(), "123456789");
+        for bad in [
+            "",
+            "123&scale=1",
+            "../other",
+            "12#frag",
+            "1 2",
+            "١٢٣", // non-ASCII digits
+            "123456789012345678901",
+        ] {
+            assert!(validate_image_id(bad).is_err(), "{bad:?} must be refused");
+        }
     }
 
     #[test]
@@ -280,5 +304,31 @@ mod tests {
             instants[1] - instants[0],
             Duration::minutes(MIN_SEQUENCE_STEP_MINUTES)
         );
+        let instants = sequence_instants(end, 2, 1_000_000);
+        assert_eq!(
+            instants[1] - instants[0],
+            Duration::minutes(MAX_SEQUENCE_STEP_MINUTES)
+        );
+    }
+
+    #[test]
+    fn hostile_step_values_cannot_panic_the_sequence() {
+        let end = Utc::now();
+        for step in [i64::MIN, -1, 0, i64::MAX] {
+            let instants = sequence_instants(end, MAX_SEQUENCE_FRAMES, step);
+            assert_eq!(instants.len(), MAX_SEQUENCE_FRAMES as usize);
+            assert_eq!(*instants.last().unwrap(), end);
+            assert!(instants.windows(2).all(|w| w[0] < w[1]));
+        }
+    }
+
+    #[test]
+    fn instants_before_the_representable_range_are_skipped_not_panicked() {
+        // An `end` so early that stepping back falls off chrono's range: the
+        // unrepresentable frames are dropped, the rest (including `end`) kept.
+        let end = DateTime::<Utc>::MIN_UTC + Duration::minutes(MAX_SEQUENCE_STEP_MINUTES);
+        let instants = sequence_instants(end, MAX_SEQUENCE_FRAMES, MAX_SEQUENCE_STEP_MINUTES);
+        assert_eq!(instants.len(), 2);
+        assert_eq!(*instants.last().unwrap(), end);
     }
 }
