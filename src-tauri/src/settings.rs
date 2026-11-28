@@ -20,9 +20,6 @@ pub struct Settings {
     pub schema_version: u32,
     /// IANA time zone name, or `UTC`. "Tonight" wording requires a known zone.
     pub display_time_zone: String,
-    /// Optional user-selected region, used only to qualify wording. Never a
-    /// city-level forecast derived from planetary indices.
-    pub region_label: Option<String>,
     pub alert: AlertSettings,
     /// Upper bound on the local cache, enforced on startup and after refresh.
     pub cache_limit_mb: u64,
@@ -48,7 +45,6 @@ impl Default for Settings {
         Self {
             schema_version: swo_core::SCHEMA_VERSION,
             display_time_zone: "UTC".into(),
-            region_label: None,
             alert: AlertSettings::default(),
             cache_limit_mb: 256,
             snapshot_retention: 48,
@@ -76,6 +72,13 @@ impl Settings {
                     s.alert = AlertSettings::default();
                 }
                 s.clamp_limits();
+                if !is_plausible_time_zone(&s.display_time_zone) {
+                    eprintln!(
+                        "settings: display_time_zone {:?} is not a zone name, using UTC",
+                        s.display_time_zone
+                    );
+                    s.display_time_zone = Self::default().display_time_zone;
+                }
                 s
             }
             Err(_) => {
@@ -103,6 +106,18 @@ impl Settings {
             ));
         }
         Ok(())
+    }
+
+    /// Check the display time zone's shape. The name is handed to the
+    /// webview's `Intl` formatter, which is what knows the zone database; this
+    /// only keeps a value that could not be a zone name out of the settings
+    /// file and out of export metadata.
+    pub fn validate_time_zone(&self) -> Result<(), String> {
+        if is_plausible_time_zone(&self.display_time_zone) {
+            Ok(())
+        } else {
+            Err("Time zone must be UTC or an IANA zone name such as Europe/Helsinki.".into())
+        }
     }
 
     /// Replace out-of-range cache bounds read from disk with the defaults.
@@ -145,9 +160,61 @@ impl Settings {
     }
 }
 
+/// Whether `zone` has the shape of an IANA zone name: 1–64 characters drawn
+/// from letters, digits and `_ + - /`. Shape only; see
+/// [`Settings::validate_time_zone`].
+pub fn is_plausible_time_zone(zone: &str) -> bool {
+    (1..=64).contains(&zone.len())
+        && zone
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-' | b'/'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_zone_names_are_checked_for_shape() {
+        for ok in [
+            "UTC",
+            "Europe/Helsinki",
+            "America/Argentina/Buenos_Aires",
+            "Etc/GMT+5",
+        ] {
+            assert!(is_plausible_time_zone(ok), "{ok}");
+        }
+        let too_long = "A".repeat(65);
+        for bad in [
+            "",
+            "Europe/Hel sinki",
+            "<script>",
+            "UTC\n",
+            too_long.as_str(),
+        ] {
+            assert!(!is_plausible_time_zone(bad), "{bad:?}");
+        }
+        let mut s = Settings::default();
+        assert!(s.validate_time_zone().is_ok());
+        s.display_time_zone = "not a zone!".into();
+        assert!(s.validate_time_zone().unwrap_err().contains("IANA"));
+    }
+
+    #[test]
+    fn an_impossible_stored_time_zone_falls_back_to_utc() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            Settings::path(dir.path()),
+            r#"{"display_time_zone":"<b>nope</b>","region_label":"kept readable"}"#,
+        )
+        .unwrap();
+        let s = Settings::load(dir.path());
+        assert_eq!(s.display_time_zone, "UTC");
+        assert!(
+            !dir.path().join("settings.json.corrupt").exists(),
+            "a file written by an older version, with a field since removed, still loads"
+        );
+    }
 
     #[test]
     fn defaults_round_trip_through_disk() {

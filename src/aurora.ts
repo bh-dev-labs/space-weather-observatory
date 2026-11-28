@@ -15,7 +15,7 @@ import land110m from "world-atlas/land-110m.json";
 import { button, el } from "./dom";
 import { fmtAge, fmtDuration, fmtUtc } from "./format";
 import * as ipc from "./ipc";
-import type { AppState } from "./state";
+import { type AppState, datasetNow } from "./state";
 import type { AuroraGrid } from "./types";
 import { uiScale } from "./scale";
 
@@ -274,7 +274,7 @@ export function renderAuroraView(state: AppState): HTMLElement {
       el("div", {}, el("strong", {}, meta.model)),
       el("div", { class: "note" },
         `Observation time ${fmtUtc(meta.observation_time)} · forecast time ${fmtUtc(meta.forecast_time)} · ` +
-        `stated lead ${fmtDuration(meta.lead_time_minutes * 60)} · product age ${fmtAge(meta.forecast_time)}`),
+        `stated lead ${fmtDuration(meta.lead_time_minutes * 60)} · product age ${fmtAge(meta.observation_time, new Date(datasetNow(state)))}`),
     ),
     el("div", { class: "aurora-legend" },
       el("span", {}, "0%"),

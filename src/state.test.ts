@@ -2,7 +2,10 @@
  *  (no DOM is touched: `initialState` is never called here). */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { computeDatasetNow, datasetNow, datasetNowFor, wallClockDependentDiffer } from "./state.ts";
+import {
+  computeDatasetNow, datasetNow, datasetNowFor, effectiveReducedMotion, shouldRefreshSunImages, statusAgeBasis,
+  wallClockDependentDiffer,
+} from "./state.ts";
 import type { ForecastRecord, KpInterval, ProductStatus } from "./types.ts";
 import type { Dashboard, Observation, Series } from "./types.ts";
 
@@ -76,4 +79,54 @@ test("a poll with unchanged payloads still re-renders when wall-clock judgements
   assert.equal(wallClockDependentDiffer(same, { ...twin, statuses: [status("stale")] }), true, "a freshness flip re-renders");
   assert.equal(wallClockDependentDiffer(same, { ...twin, bulletins: [bulletin("expired", "2026-09-06T06:00:00Z")] }), true, "an expiring warning re-renders");
   assert.equal(wallClockDependentDiffer(same, { ...twin, kp: [kpCell(), kpCell()] }), true, "a Kp interval that has just started re-renders");
+});
+
+test("sample-timed products age their newest sample against the dataset clock", () => {
+  const s: ProductStatus = {
+    product: "rtsw_wind_1m", state: "ok",
+    last_success: "2026-09-06T18:04:33Z", last_sample_time: "2026-09-06T17:59:00Z",
+  };
+  const basis = statusAgeBasis(s, Date.parse("2026-09-06T18:01:00Z"), "2026-09-06T18:04:33Z");
+  assert.equal(basis.time, "2026-09-06T17:59:00Z");
+  assert.equal(basis.now.toISOString(), "2026-09-06T18:01:00.000Z");
+});
+
+test("fetch-timed products age the last fetch against the assembly time", () => {
+  // The prediction's newest item is years ahead; the feed is still healthy.
+  const s: ProductStatus = {
+    product: "solar_cycle_predicted", state: "ok",
+    last_success: "2026-09-06T18:00:00Z", last_sample_time: "2030-12-01T00:00:00Z",
+  };
+  const basis = statusAgeBasis(s, Date.parse("2026-09-06T17:55:00Z"), "2026-09-06T18:04:00Z");
+  assert.equal(basis.time, "2026-09-06T18:00:00Z");
+  // Not the dataset clock, which sits behind the fetch and would read "in the future".
+  assert.equal(basis.now.toISOString(), "2026-09-06T18:04:00.000Z");
+
+  // A fetch stamped after assembly is "just now", never a future event.
+  const late = statusAgeBasis({ ...s, last_success: "2026-09-06T18:05:00Z" }, 0, "2026-09-06T18:04:00Z");
+  assert.equal(late.now.toISOString(), "2026-09-06T18:05:00.000Z");
+
+  // Never fetched successfully: fall back to the item time rather than nothing.
+  const never = statusAgeBasis({ product: "alerts", state: "error", last_sample_time: "2026-09-06T12:00:00Z" },
+    0, "2026-09-06T18:04:00Z");
+  assert.equal(never.time, "2026-09-06T12:00:00Z");
+});
+
+test("reduced motion is the OS preference or the forced setting", () => {
+  assert.equal(effectiveReducedMotion(false, null), false);
+  assert.equal(effectiveReducedMotion(false, { force_reduced_motion: false }), false);
+  assert.equal(effectiveReducedMotion(false, { force_reduced_motion: true }), true);
+  assert.equal(effectiveReducedMotion(true, { force_reduced_motion: false }), true);
+  assert.equal(effectiveReducedMotion(true, null), true);
+});
+
+test("sun imagery refreshes only in live mode with no sequence playing", () => {
+  const live = dashboard(0, {});
+  const seq = { frames: [], index: 0, playing: false, loading: false, error: null };
+  assert.equal(shouldRefreshSunImages({ dashboard: live, sunSequences: {} }), true);
+  assert.equal(shouldRefreshSunImages({ dashboard: live, sunSequences: { aia193: seq } }), true);
+  assert.equal(shouldRefreshSunImages({ dashboard: live, sunSequences: { aia193: seq, aia304: { ...seq, playing: true } } }), false);
+  assert.equal(shouldRefreshSunImages({ dashboard: { ...live, mode: "demo" }, sunSequences: {} }), false);
+  assert.equal(shouldRefreshSunImages({ dashboard: { ...live, mode: "replay" }, sunSequences: {} }), false);
+  assert.equal(shouldRefreshSunImages({ dashboard: null, sunSequences: {} }), false);
 });

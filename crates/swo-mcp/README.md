@@ -64,7 +64,7 @@ model is told to write in the past tense.
 | `get_kp` | Kp per 3-hour interval with **observed**, **NOAA-estimated** and **forecast** values in separate lists, never merged. Intervals NOAA labels "estimated" that had not begun at retrieval are listed apart. `hours_back`, `hours_ahead`, `at`. |
 | `get_xray_flares` | GOES long-band flare activity over 24 h: latest class, background, peak, and each period at or above `min_class` (default C), using the app's flux classifier. `at` replays. |
 | `get_solar_wind` | 1-minute speed, density, Bt, Bz (GSM) over `window_minutes` (default 120) with a summary and provenance. `at` replays retained snapshots. |
-| `list_products` | Every product key, whether it is cached, source URL, `retrieved_at`, age, replay snapshot count. |
+| `list_products` | Every product key, whether it is cached, source URL, `retrieved_at` (payload first seen), `last_seen_at` (most recent fetch that returned it), age since `last_seen_at`, replay snapshot count. |
 | `get_report` | The latest saved report and whether it is still current, with the reasons if not. |
 | `save_report` | Save a new report. Pass only the prose; the server adds the title, readings table and footer, and records the fingerprint. |
 

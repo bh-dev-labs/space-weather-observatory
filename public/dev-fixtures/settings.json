@@ -1,7 +1,6 @@
 {
   "schema_version": 1,
   "display_time_zone": "UTC",
-  "region_label": null,
   "alert": {
     "enabled": true,
     "entry_threshold_km_s": 500.0,

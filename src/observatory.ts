@@ -3,12 +3,13 @@
 import { ChartStack, type Panel, seriesTimes, xrayTickLabel } from "./chart";
 import { append, button, el } from "./dom";
 import {
-  bzOrientation, fmtAge, fmtDuration, fmtFlux, fmtInZone, fmtUtc, fmtWithUnit, fluxClass, NO_VALUE,
+  bzOrientation, fmtAge, fmtDuration, fmtFlux, fmtInZone, fmtUtc, fmtWithUnit, fluxClass, localLabel, NO_VALUE,
 } from "./format";
+import { apParts, dailyMaxKp, probabilityTable } from "./geomag";
 import type { AppState } from "./state";
-import { datasetNow, INTERVAL_PRESETS } from "./state";
+import { datasetNow, INTERVAL_PRESETS, statusAgeBasis } from "./state";
 import type { Dashboard, DomainStatus, Observation, ProductStatus, Series, Statement } from "./types";
-import { SERIES } from "./types";
+import { kpSeriesKey, resolveSeriesKey, SERIES } from "./types";
 import { uiScale } from "./scale";
 
 // --- Readings strip -----------------------------------------------------------
@@ -184,7 +185,7 @@ export function renderReadings(state: AppState): HTMLElement {
     stale: isStale(btObs, bt?.nominal_cadence_seconds ?? 60, now),
   }));
 
-  const kp = d.series[SERIES.kp];
+  const kp = d.series[kpSeriesKey(d.series)];
   const kpObs = latestIntervalStartedBy(kp, now);
   strip.append(readingCard({
     label: "Planetary Kp (estimated)",
@@ -321,14 +322,15 @@ export function buildPanels(d: Dashboard): Panel[] {
       minHeight: 90,
     });
   }
-  if (s(SERIES.kp)) {
+  const kp = s(kpSeriesKey(d.series));
+  if (kp) {
     panels.push({
       id: "kp",
       title: "Planetary Kp",
       unit: "Kp (3-hour intervals)",
       scale: "kp",
       note: "solid = NOAA estimate/observation · hatched = NOAA forecast · green quiet, amber active, red storm",
-      series: [{ series: s(SERIES.kp)!, colour: "#7f9bd0", colourFor: kpColour }],
+      series: [{ series: kp, colour: "#7f9bd0", colourFor: kpColour }],
       references: [{ value: 5, label: "Kp 5: geomagnetic storm (G1) begins" }],
       forecast: d.kp
         .filter((i) => i.kind === "predicted" && i.observation.value !== null)
@@ -356,6 +358,7 @@ export function renderSidePanel(
   panel.append(renderStatuses(d, state));
   panel.append(renderScales(d));
   panel.append(renderOutlook(d));
+  panel.append(renderGeomagOutlook(d));
   panel.append(renderBulletins(d));
   return panel;
 }
@@ -426,7 +429,8 @@ function renderSelectionDetail(
   const section = el("section", { "aria-label": "Selected measurement" });
   section.append(el("h2", {}, state.selection.pinned ? "Pinned measurement" : "Latest measurement"));
   const d = state.dashboard!;
-  const key = state.focusSeries ?? SERIES.speed;
+  // A focus on Kp follows whichever Kp series this dashboard carries.
+  const key = resolveSeriesKey(d.series, state.focusSeries ?? SERIES.speed);
   const series = d.series[key];
   if (!series) {
     section.append(el("p", { class: "note" }, "This series is not available in the current dataset."));
@@ -495,19 +499,22 @@ function renderStatuses(d: Dashboard, state: AppState): HTMLElement {
   const section = el("section", { "aria-label": "Source status" });
   section.append(el("h2", {}, "Source status"));
   const list = el("ul", { class: "status-list" });
-  const now = new Date(datasetNow(state));
+  const now = datasetNow(state);
   for (const s of d.statuses) {
-    list.append(statusRow(s, now));
+    list.append(statusRow(s, now, d.assembled_at));
   }
   section.append(list);
   return section;
 }
 
-function statusRow(s: ProductStatus, now: Date): HTMLElement {
+function statusRow(s: ProductStatus, datasetNowMs: number, assembledAt: string): HTMLElement {
+  // The message is shown in every state: an `error` row still has data, and
+  // the message is what says why the last fetch failed.
+  const age = statusAgeBasis(s, datasetNowMs, assembledAt);
   const row = el("li", { class: "status-row" },
     el("span", { class: `dot ${s.state}`, "aria-hidden": "true" }),
     el("span", {}, s.product, s.message ? el("div", { class: "note" }, s.message) : null),
-    el("span", { class: "age" }, s.state === "unavailable" ? "unavailable" : fmtAge(s.last_sample_time ?? s.last_success, now)),
+    el("span", { class: "age" }, s.state === "unavailable" ? "unavailable" : fmtAge(age.time, age.now)),
   );
   row.setAttribute("title", `${s.product}: ${s.state}`);
   return row;
@@ -525,19 +532,61 @@ function renderOutlook(d: Dashboard): HTMLElement {
   section.append(
     el("div", { class: "note" }, `NOAA 3-day forecast issued ${fmtUtc(f.issued_at)}`),
   );
-  const days = new Map<string, { max: number; scale: string | null }>();
-  for (const cell of f.kp) {
-    const day = cell.interval_start.slice(0, 10);
-    const prev = days.get(day);
-    if (!prev || cell.kp > prev.max) days.set(day, { max: cell.kp, scale: cell.noaa_scale });
-  }
   const table = el("table", { class: "table" },
     el("tr", {}, el("th", {}, "UTC day"), el("th", {}, "Highest forecast Kp"), el("th", {}, "NOAA label")));
-  for (const [day, v] of days) {
-    table.append(el("tr", {}, el("td", {}, day), el("td", {}, v.max.toFixed(2)), el("td", {}, v.scale ?? "—")));
+  for (const v of dailyMaxKp(f.kp)) {
+    table.append(el("tr", {}, el("td", {}, v.day), el("td", {}, v.max.toFixed(2)), el("td", {}, v.scale ?? "—")));
   }
   section.append(table);
   if (f.rationale) section.append(el("p", { class: "note" }, f.rationale));
+  section.append(el("p", { class: "note" },
+    "Forecast values describe possible conditions in the stated period. They are not observations and may not occur."));
+  return section;
+}
+
+/** NOAA's 3-day geomagnetic forecast: the daily Ap index and the activity
+ *  probabilities. Its Kp breakdown is summarised in one line, since the
+ *  official outlook above already tabulates forecast Kp by day. */
+function renderGeomagOutlook(d: Dashboard): HTMLElement {
+  const section = el("section", { "aria-label": "Geomagnetic forecast" });
+  section.append(el("h2", {}, "Geomagnetic forecast"));
+  const f = d.three_day_geomag;
+  if (!f) {
+    section.append(el("p", { class: "note" },
+      "Geomagnetic forecast unavailable. That is a gap in information, not evidence of quiet conditions."));
+    return section;
+  }
+  section.append(
+    el("div", { class: "note" }, `NOAA 3-day geomagnetic forecast issued ${fmtUtc(f.issued_at)}`),
+  );
+
+  section.append(el("h3", {}, "Planetary Ap index (daily)"));
+  const ap = apParts(f.ap);
+  if (ap.length) {
+    const rows = el("dl", { class: "detail-rows" });
+    for (const part of ap) rows.append(el("dt", {}, part.kind), el("dd", {}, part.text));
+    section.append(rows);
+  } else {
+    section.append(el("p", { class: "note" }, "Ap values unavailable in this issue."));
+  }
+
+  section.append(el("h3", {}, "Activity probabilities"));
+  const probs = probabilityTable(f.activity_probabilities);
+  if (probs) {
+    const table = el("table", { class: "table" },
+      el("tr", {}, el("th", {}, "NOAA activity level"), ...probs.days.map((day) => el("th", {}, day))));
+    for (const row of probs.rows) {
+      table.append(el("tr", {}, el("td", {}, row.level), ...row.cells.map((cell) => el("td", {}, cell))));
+    }
+    section.append(table);
+  } else {
+    section.append(el("p", { class: "note" }, "Activity probabilities unavailable in this issue."));
+  }
+
+  const kp = dailyMaxKp(f.kp);
+  section.append(el("p", { class: "note" }, kp.length
+    ? `Highest forecast Kp by UTC day: ${kp.map((v) => `${v.day}: ${v.max.toFixed(2)}`).join(" · ")}`
+    : "Forecast Kp unavailable in this issue."));
   section.append(el("p", { class: "note" },
     "Forecast values describe possible conditions in the stated period. They are not observations and may not occur."));
   return section;
@@ -605,10 +654,18 @@ export function renderTimeline(state: AppState, cb: TimelineCallbacks): HTMLElem
   scrub.addEventListener("input", () => cb.onSelect(Number(scrub.value)));
   bar.append(scrub);
 
+  // UTC stays the primary label; the configured zone is added beside it.
+  const zone = state.settings?.display_time_zone;
+  const selectedIso = new Date(state.selection.time).toISOString();
+  const selectedLocal = localLabel(selectedIso, zone, true);
   bar.append(el("span", { class: "note" },
-    `${fmtUtc(new Date(state.selection.time).toISOString(), true)}${state.selection.pinned ? " (pinned)" : ""}`));
+    `${fmtUtc(selectedIso, true)}${state.selection.pinned ? " (pinned)" : ""}`,
+    selectedLocal ? el("span", { class: "local-time" }, ` · ${selectedLocal}`) : null));
 
   bar.append(button("Return to now", cb.onReturnToNow, "ghost"));
-  bar.append(el("span", { class: "note" }, `latest data ${fmtUtc(new Date(now).toISOString())}`));
+  const latestIso = new Date(now).toISOString();
+  const latestLocal = localLabel(latestIso, zone);
+  bar.append(el("span", { class: "note" }, `latest data ${fmtUtc(latestIso)}`,
+    latestLocal ? el("span", { class: "local-time" }, ` · ${latestLocal}`) : null));
   return bar;
 }

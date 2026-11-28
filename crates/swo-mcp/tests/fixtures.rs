@@ -21,20 +21,59 @@ fn fixture(name: &str) -> String {
     std::fs::read_to_string(format!("{dir}{name}")).unwrap()
 }
 
-fn cache() -> Connection {
+/// The schema-1 tables: one row per distinct payload, stamped only with the
+/// time it was first retrieved.
+const SCHEMA_1: &str = "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+     CREATE TABLE snapshots (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         product TEXT NOT NULL, source_url TEXT NOT NULL,
+         retrieved_at TEXT NOT NULL, sha256 TEXT NOT NULL, payload TEXT NOT NULL,
+         UNIQUE (product, sha256));
+     INSERT INTO meta VALUES ('schema_version', '1');";
+
+/// What the schema-2 migration adds: the most recent fetch that returned the
+/// same bytes, backfilled from `retrieved_at`.
+const SCHEMA_2_MIGRATION: &str = "ALTER TABLE snapshots ADD COLUMN last_seen_at TEXT;
+     UPDATE snapshots SET last_seen_at = retrieved_at;
+     UPDATE meta SET value = '2' WHERE key = 'schema_version';";
+
+/// A cache as the app before `last_seen_at` wrote it, with the solar wind only.
+fn schema_1_cache() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-         CREATE TABLE snapshots (
-             id INTEGER PRIMARY KEY AUTOINCREMENT,
-             product TEXT NOT NULL, source_url TEXT NOT NULL,
-             retrieved_at TEXT NOT NULL, sha256 TEXT NOT NULL, payload TEXT NOT NULL,
-             UNIQUE (product, sha256));
-         INSERT INTO meta VALUES ('schema_version', '1');",
-    )
-    .unwrap();
+    conn.execute_batch(SCHEMA_1).unwrap();
+    insert_wind(&conn);
+    conn
+}
+
+/// The current (schema 2) cache with the solar wind only.
+fn cache() -> Connection {
+    let conn = schema_1_cache();
+    conn.execute_batch(SCHEMA_2_MIGRATION).unwrap();
+    conn
+}
+
+/// Record that a later fetch of `product` returned the bytes it stored first.
+fn seen_again(conn: &Connection, product: &str, at: &str) {
+    let rows = conn
+        .execute(
+            "UPDATE snapshots SET last_seen_at = ?2
+             WHERE id = (SELECT MIN(id) FROM snapshots WHERE product = ?1)",
+            params![product, t(at).to_rfc3339()],
+        )
+        .unwrap();
+    assert_eq!(rows, 1, "{product} has a snapshot to re-see");
+}
+
+fn sha256_hex(payload: &str) -> String {
+    Sha256::digest(payload.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn insert_wind(conn: &Connection) {
     insert(
-        &conn,
+        conn,
         &[
             (
                 "rtsw_wind_1m",
@@ -48,16 +87,15 @@ fn cache() -> Connection {
             ),
         ],
     );
-    conn
 }
 
 fn insert(conn: &Connection, products: &[(&str, &str, &str)]) {
+    let has_last_seen = conn
+        .prepare("SELECT last_seen_at FROM snapshots LIMIT 0")
+        .is_ok();
     for &(product, file, url) in products {
         let payload = fixture(file);
-        let sha: String = Sha256::digest(payload.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let sha = sha256_hex(&payload);
         conn.execute(
             "INSERT INTO snapshots (product, source_url, retrieved_at, sha256, payload)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -66,6 +104,13 @@ fn insert(conn: &Connection, products: &[(&str, &str, &str)]) {
             params![product, url, t(CAPTURED_AT).to_rfc3339(), sha, payload],
         )
         .unwrap();
+        if has_last_seen {
+            conn.execute(
+                "UPDATE snapshots SET last_seen_at = retrieved_at WHERE last_seen_at IS NULL",
+                [],
+            )
+            .unwrap();
+        }
     }
 }
 
@@ -227,6 +272,159 @@ async fn rejects_an_unknown_schema() {
     )
     .unwrap();
     assert!(SwoServer::from_connection(conn).is_err());
+}
+
+// ---------------------------------------------------------------- first seen vs last seen
+
+#[tokio::test]
+async fn an_unchanged_feed_that_is_still_being_fetched_is_not_stale() {
+    // Two days on, every product still returns the bytes captured on 2026-09-06,
+    // and the app confirmed that four minutes ago.
+    let conn = full_cache();
+    for product in swo_mcp::PRODUCTS {
+        seen_again(&conn, product, "2026-09-08T18:00:00Z");
+    }
+    let server = SwoServer::from_connection(conn)
+        .unwrap()
+        .with_fixed_now(t("2026-09-08T18:04:00Z"));
+
+    let d = server.get_dashboard().await.unwrap().0;
+    assert_eq!(d.oldest_retrieval_age_minutes, Some(4));
+    assert_eq!(d.realtime_retrieval_age_minutes, Some(4));
+    assert!(d.stale_data_warning.is_none(), "{:?}", d.stale_data_warning);
+    // Provenance still says when these bytes first arrived.
+    let alerts = d.bulletins.unwrap().source;
+    assert_eq!(alerts.retrieved_at, CAPTURED_AT);
+    assert_eq!(alerts.last_seen_at, "2026-09-08T18:00:00Z");
+    assert_eq!(alerts.retrieved_age_minutes, 4);
+    // Seeing the same bytes again is not a change of data.
+    assert_eq!(
+        d.data_fingerprint,
+        full_server()
+            .get_dashboard()
+            .await
+            .unwrap()
+            .0
+            .data_fingerprint
+    );
+
+    let list = server.list_products().await.unwrap().0;
+    assert!(list.products.iter().all(|p| p.age_minutes == Some(4)));
+    assert!(
+        list.products
+            .iter()
+            .all(|p| p.retrieved_at.as_deref() == Some(CAPTURED_AT))
+    );
+
+    let kp = server
+        .get_kp(Parameters(KpRequest::default()))
+        .await
+        .unwrap()
+        .0;
+    assert!(kp.sources.iter().all(|s| s.retrieved_age_minutes == 4));
+}
+
+#[tokio::test]
+async fn a_schema_1_cache_is_read_with_first_seen_standing_in_for_last_seen() {
+    let server = SwoServer::from_connection(schema_1_cache())
+        .unwrap()
+        .with_fixed_now(t("2026-09-06T18:30:00Z"));
+
+    let list = server.list_products().await.unwrap().0;
+    let wind = list
+        .products
+        .iter()
+        .find(|p| p.product == "rtsw_wind_1m")
+        .unwrap();
+    assert_eq!(wind.age_minutes, Some(26));
+    assert_eq!(wind.retrieved_at.as_deref(), Some(CAPTURED_AT));
+    assert_eq!(wind.last_seen_at, wind.retrieved_at);
+
+    let d = server.get_dashboard().await.unwrap().0;
+    assert_eq!(d.realtime_retrieval_age_minutes, Some(26));
+    let sources = d.solar_wind.unwrap().sources;
+    assert!(sources.iter().all(|s| s.last_seen_at == CAPTURED_AT));
+
+    let req = SolarWindRequest {
+        window_minutes: Some(60),
+        at: Some(CAPTURED_AT.into()),
+    };
+    let replay = server.get_solar_wind(Parameters(req)).await.unwrap().0;
+    assert_eq!(replay.sources.len(), 2);
+}
+
+#[tokio::test]
+async fn a_row_not_yet_backfilled_counts_from_when_it_was_first_seen() {
+    let conn = cache();
+    conn.execute("UPDATE snapshots SET last_seen_at = NULL", [])
+        .unwrap();
+    let server = SwoServer::from_connection(conn)
+        .unwrap()
+        .with_fixed_now(t("2026-09-06T18:30:00Z"));
+    let d = server.get_dashboard().await.unwrap().0;
+    assert_eq!(d.realtime_retrieval_age_minutes, Some(26));
+    let sources = d.solar_wind.unwrap().sources;
+    assert!(sources.iter().all(|s| s.last_seen_at == CAPTURED_AT));
+}
+
+#[tokio::test]
+async fn the_latest_snapshot_is_the_one_seen_most_recently_while_replay_goes_by_first_seen() {
+    // 18:04 payload A arrives; 18:10 the provider serves B; 18:20 it serves A again.
+    let conn = cache();
+    let a = fixture("rtsw_wind_1m.json");
+    let b = format!("{a}\n"); // same readings, different bytes
+    conn.execute(
+        "INSERT INTO snapshots (product, source_url, retrieved_at, last_seen_at, sha256, payload)
+         VALUES ('rtsw_wind_1m', ?1, ?2, ?2, ?3, ?4)",
+        params![
+            swo_core::parse::rtsw::WIND_URL,
+            t("2026-09-06T18:10:00Z").to_rfc3339(),
+            sha256_hex(&b),
+            b
+        ],
+    )
+    .unwrap();
+    seen_again(&conn, "rtsw_wind_1m", "2026-09-06T18:20:00Z");
+    let server = SwoServer::from_connection(conn)
+        .unwrap()
+        .with_fixed_now(t("2026-09-06T18:30:00Z"));
+    let wind_source = |at: Option<&str>| {
+        let server = server.clone();
+        let req = SolarWindRequest {
+            window_minutes: Some(60),
+            at: at.map(String::from),
+        };
+        async move {
+            let r = server.get_solar_wind(Parameters(req)).await.unwrap().0;
+            r.sources
+                .into_iter()
+                .find(|s| s.product == "rtsw_wind_1m")
+                .unwrap()
+        }
+    };
+
+    // Now: A is what the provider is serving, though B was stored later.
+    let latest = wind_source(None).await;
+    assert_eq!(latest.payload_sha256, sha256_hex(&a));
+    assert_eq!(latest.retrieved_at, CAPTURED_AT);
+    assert_eq!(latest.last_seen_at, "2026-09-06T18:20:00Z");
+    let list = server.list_products().await.unwrap().0;
+    let wind = list
+        .products
+        .iter()
+        .find(|p| p.product == "rtsw_wind_1m")
+        .unwrap();
+    assert_eq!((wind.age_minutes, wind.snapshot_count), (Some(10), 2));
+
+    // Replay at 18:15: B was the newest payload published by then.
+    let then = wind_source(Some("2026-09-06T18:15:00Z")).await;
+    assert_eq!(then.payload_sha256, sha256_hex(&b));
+    assert_eq!(then.last_seen_at, "2026-09-06T18:10:00Z");
+
+    // Replay at 18:05: A, and the replay does not know A will be seen at 18:20.
+    let earlier = wind_source(Some("2026-09-06T18:05:00Z")).await;
+    assert_eq!(earlier.payload_sha256, sha256_hex(&a));
+    assert_eq!(earlier.last_seen_at, "2026-09-06T18:05:00Z");
 }
 
 // ---------------------------------------------------------------- dashboard
@@ -595,8 +793,96 @@ fn thinking_blocks_are_removed_from_model_output() {
     );
     assert_eq!(ollama::strip_thinking("no tags"), "no tags");
     assert_eq!(
+        ollama::strip_thinking("a <think>one</think>b <think>two</think>c"),
+        "a b c"
+    );
+}
+
+#[test]
+fn a_stray_closing_tag_does_not_hide_a_later_thinking_block() {
+    // The closing tag is searched for after the opening one, not from the start.
+    assert_eq!(
+        ollama::strip_thinking("</think> stray <think>hidden</think> **Calm.**"),
+        "</think> stray  **Calm.**"
+    );
+}
+
+#[test]
+fn an_unclosed_thinking_block_is_dropped_to_the_end() {
+    assert_eq!(
+        ollama::strip_thinking("**Calm.**\n<think>and then the reply was cut off"),
+        "**Calm.**"
+    );
+    assert_eq!(
         ollama::strip_thinking("</think> stray <think>"),
-        "</think> stray <think>"
+        "</think> stray"
+    );
+    assert_eq!(ollama::strip_thinking("<think>only thoughts"), "");
+}
+
+#[test]
+fn only_loopback_endpoints_bypass_the_proxy() {
+    for local in [
+        "http://127.0.0.1:11434",
+        "http://127.8.9.10:11434",
+        "http://localhost:11434",
+        "http://LOCALHOST",
+        "http://[::1]:11434",
+    ] {
+        assert!(ollama::is_loopback_endpoint(local), "{local}");
+    }
+    for remote in [
+        "http://192.168.1.20:11434",
+        "http://ollama.example:11434",
+        "http://localhost.example:11434",
+        "http://127.0.0.1.example:11434",
+        "http://[2001:db8::1]:11434",
+        "not a url",
+    ] {
+        assert!(!ollama::is_loopback_endpoint(remote), "{remote}");
+    }
+}
+
+/// Serves one HTTP reply on a loopback port, then closes.
+fn serve_once(reply: String) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        // The request is a bodiless GET, so its headers are all there is to read.
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+            }
+        }
+        stream.write_all(reply.as_bytes()).unwrap();
+    });
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn a_redirect_from_the_model_endpoint_is_refused_not_followed() {
+    // Where the redirect points. Nothing may ever connect to it.
+    let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    elsewhere.set_nonblocking(true).unwrap();
+    let target = format!("http://{}/api/tags", elsewhere.local_addr().unwrap());
+
+    let (addr, served) = serve_once(format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    ));
+    let mut llm = ollama::Ollama::with_host(&addr.to_string(), None).unwrap();
+    let err = llm.model().await.unwrap_err();
+    served.join().unwrap();
+
+    assert!(err.contains("redirect") && err.contains(&target), "{err}");
+    assert_eq!(
+        elsewhere.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "the redirect target was never contacted"
     );
 }
 

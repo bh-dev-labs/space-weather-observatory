@@ -183,3 +183,59 @@ function statusesDiffer(a: ProductStatus[], b: ProductStatus[]): boolean {
   }
   return false;
 }
+
+/** Products whose freshness the backend judges by when they were last fetched
+ *  rather than by their newest item. That item can be days old on a healthy
+ *  feed (the latest bulletin, a forecast issue, last month's sunspot number)
+ *  or years ahead (the end of the solar-cycle prediction), so its age says
+ *  nothing about whether the feed is working. */
+const FETCH_TIMED_PRODUCTS: ReadonlySet<string> = new Set([
+  "alerts",
+  "noaa_scales",
+  "three_day_forecast",
+  "three_day_geomag_forecast",
+  "goes_instrument_sources",
+  "solar_cycle_observed",
+  "solar_cycle_predicted",
+]);
+
+/** Which instant a status row's age is measured from, and against which clock.
+ *
+ *  Sample-timed products age their newest sample against the dataset clock,
+ *  like every reading. Fetch-timed products age the last successful fetch
+ *  against the time the dashboard was assembled: a fetch happens on the wall
+ *  clock, which runs ahead of the newest sample, so against the dataset clock
+ *  a healthy fetch would read "in the future". In demo and replay the
+ *  assembly time is the dataset's own, so those ages stay frozen too. */
+export function statusAgeBasis(
+  s: ProductStatus,
+  datasetNowMs: number,
+  assembledAt: string,
+): { time: string | undefined; now: Date } {
+  if (!FETCH_TIMED_PRODUCTS.has(s.product)) {
+    return { time: s.last_sample_time ?? s.last_success, now: new Date(datasetNowMs) };
+  }
+  const time = s.last_success ?? s.last_sample_time;
+  // A fetch that completed while the dashboard was being assembled is "just
+  // now", not a future event, so the clock never sits behind the fetch.
+  const instants = [new Date(assembledAt).getTime(), time ? new Date(time).getTime() : NaN]
+    .filter((t) => Number.isFinite(t));
+  return { time, now: new Date(instants.length ? Math.max(...instants) : datasetNowMs) };
+}
+
+/** Motion is reduced when either the operating system asks for it or the
+ *  user forced it in settings; neither can switch the other off. */
+export function effectiveReducedMotion(
+  osPrefers: boolean,
+  settings: Pick<Settings, "force_reduced_motion"> | null,
+): boolean {
+  return osPrefers || settings?.force_reduced_motion === true;
+}
+
+/** Whether the periodic refresh of "current" sun imagery should act now. Only
+ *  live mode has current imagery, and a new set re-renders the Sources view,
+ *  which would interrupt a sequence the user is playing. */
+export function shouldRefreshSunImages(state: Pick<AppState, "dashboard" | "sunSequences">): boolean {
+  if (state.dashboard?.mode !== "live") return false;
+  return !Object.values(state.sunSequences).some((seq) => seq?.playing);
+}

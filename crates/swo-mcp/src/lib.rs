@@ -38,8 +38,13 @@ use std::sync::{Arc, Mutex};
 use swo_core::model::{Observation, Quality};
 use swo_core::parse::rtsw;
 
-/// Cache schema this server understands (see `src-tauri/src/store.rs`).
-pub const SUPPORTED_SCHEMA: u32 = 1;
+/// Cache schemas this server understands (see `src-tauri/src/store.rs`).
+///
+/// Schema 2 added `snapshots.last_seen_at`. A payload is stored once per
+/// `(product, sha256)`, so `retrieved_at` is when those bytes were *first* seen;
+/// `last_seen_at` is the most recent fetch that returned the same bytes. Schema 1
+/// has no such column, and there `retrieved_at` stands in for both.
+pub const SUPPORTED_SCHEMAS: std::ops::RangeInclusive<u32> = 1..=2;
 
 /// Product keys, identical to `Product::key()` in `src-tauri/src/providers.rs`.
 pub const PRODUCTS: &[&str] = &[
@@ -61,8 +66,11 @@ pub const PRODUCTS: &[&str] = &[
 const INSTRUCTIONS: &str = "\
 Read-only access to the Space Weather Observatory's local cache of NOAA SWPC products. \
 Every value carries provider provenance (source_url, retrieved_at, payload_sha256) and a \
-quality state. When you state a number, cite its product and retrieved_at. Treat samples \
-with quality 'missing' as absent, never as zero. Say when data is stale (see age_minutes). \
+quality state. When you state a number, cite its product and retrieved_at. retrieved_at is \
+when the app first saw that exact payload; last_seen_at is its most recent fetch that returned \
+the same payload, and every age in minutes is measured from last_seen_at, so a feed that has \
+simply not changed is not stale. Treat samples with quality 'missing' as absent, never as zero. \
+Say when data is stale (see age_minutes). \
 Do not present observations as forecasts or invent values the tools did not return. \
 Start with get_dashboard for the current readings. Use explain_reading before explaining what \
 a reading means, and reword its text rather than explaining from memory. To keep the saved \
@@ -74,7 +82,12 @@ from get_dashboard and store it with save_report.";
 #[derive(Debug, Clone)]
 pub(crate) struct Snapshot {
     pub(crate) source_url: String,
+    /// When these exact payload bytes were first retrieved. Provenance.
     pub(crate) retrieved_at: DateTime<Utc>,
+    /// The most recent fetch that returned these same bytes: what freshness is
+    /// measured from. Equal to `retrieved_at` in a schema-1 cache, and never
+    /// later than the replay time in a point-in-time lookup.
+    pub(crate) last_seen_at: DateTime<Utc>,
     pub(crate) sha256: String,
     pub(crate) payload: String,
 }
@@ -89,35 +102,64 @@ pub(crate) fn rfc3339(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-/// Newest snapshot of `product` retrieved at or before `at` (or newest overall).
+/// Whether this cache records `last_seen_at` (schema 2). Asked of the table
+/// rather than remembered from `meta`, because the desktop app can migrate the
+/// cache while this server holds it open.
+fn has_last_seen(conn: &Connection) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('snapshots') WHERE name = 'last_seen_at')",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(|e| format!("cache query failed: {e}"))
+}
+
+/// The latest snapshot of `product`, or with `at` the newest one first
+/// retrieved at or before that time.
+///
+/// "Latest" means most recently *seen*: when a provider goes back to serving an
+/// earlier payload, that row's `last_seen_at` moves forward while its
+/// `retrieved_at` stays put. A point-in-time lookup keeps selecting by
+/// `retrieved_at`, since first-seen is what "published by then" means.
 pub(crate) fn snapshot_at(
     conn: &Connection,
     product: &str,
     at: Option<DateTime<Utc>>,
 ) -> Result<Option<Snapshot>, String> {
+    // A NULL `last_seen_at` (a row not yet backfilled) counts as `retrieved_at`.
+    let last_seen = if has_last_seen(conn)? {
+        "COALESCE(last_seen_at, retrieved_at)"
+    } else {
+        "retrieved_at"
+    };
     let row = |r: &rusqlite::Row| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
         ))
     };
     let found = match at {
         None => conn
             .query_row(
-                "SELECT source_url, retrieved_at, sha256, payload FROM snapshots
-                 WHERE product = ?1
-                 ORDER BY retrieved_at DESC, id DESC LIMIT 1",
+                &format!(
+                    "SELECT source_url, retrieved_at, {last_seen}, sha256, payload FROM snapshots
+                     WHERE product = ?1
+                     ORDER BY {last_seen} DESC, id DESC LIMIT 1"
+                ),
                 params![product],
                 row,
             )
             .optional(),
         Some(t) => conn
             .query_row(
-                "SELECT source_url, retrieved_at, sha256, payload FROM snapshots
-                 WHERE product = ?1 AND retrieved_at <= ?2
-                 ORDER BY retrieved_at DESC, id DESC LIMIT 1",
+                &format!(
+                    "SELECT source_url, retrieved_at, {last_seen}, sha256, payload FROM snapshots
+                     WHERE product = ?1 AND retrieved_at <= ?2
+                     ORDER BY retrieved_at DESC, id DESC LIMIT 1"
+                ),
                 params![product, t.to_rfc3339()],
                 row,
             )
@@ -126,10 +168,17 @@ pub(crate) fn snapshot_at(
     .map_err(|e| format!("cache query failed: {e}"))?;
 
     found
-        .map(|(source_url, retrieved, sha256, payload)| {
+        .map(|(source_url, retrieved, last_seen, sha256, payload)| {
+            let retrieved_at = parse_time(&retrieved)?;
+            let mut last_seen_at = parse_time(&last_seen)?.max(retrieved_at);
+            // A replay must not know about fetches made after the replayed moment.
+            if let Some(t) = at {
+                last_seen_at = last_seen_at.min(t);
+            }
             Ok(Snapshot {
                 source_url,
-                retrieved_at: parse_time(&retrieved)?,
+                retrieved_at,
+                last_seen_at,
                 sha256,
                 payload,
             })
@@ -146,9 +195,13 @@ pub struct ProductStatus {
     /// False when the cache holds no snapshot of this product yet.
     pub available: bool,
     pub source_url: Option<String>,
-    /// When the app retrieved the newest snapshot (not a provider timestamp).
+    /// When the app first retrieved the latest payload (not a provider timestamp).
     pub retrieved_at: Option<String>,
-    /// Minutes between `retrieved_at` and now.
+    /// The app's most recent fetch that returned that same payload. Later than
+    /// `retrieved_at` when the provider has published nothing new since.
+    pub last_seen_at: Option<String>,
+    /// Minutes between `last_seen_at` and now: how long since the app last
+    /// confirmed this product, not how long since its content last changed.
     pub age_minutes: Option<i64>,
     /// Snapshots retained for replay.
     pub snapshot_count: i64,
@@ -183,7 +236,11 @@ pub struct Sample {
 pub struct SourceRef {
     pub product: String,
     pub source_url: String,
+    /// When the app first retrieved this exact payload.
     pub retrieved_at: String,
+    /// The app's most recent fetch that returned the same payload (in a replay,
+    /// no later than the replay time).
+    pub last_seen_at: String,
     pub payload_sha256: String,
     /// Spacecraft the provider marks as the active real-time stream.
     pub spacecraft: String,
@@ -431,14 +488,13 @@ impl SwoServer {
             .optional()
             .map_err(|e| format!("not an Observatory cache: {e}"))?;
         match version.as_deref().and_then(|v| v.parse::<u32>().ok()) {
-            Some(SUPPORTED_SCHEMA) => {}
-            other => {
-                return Err(format!(
-                    "cache schema {other:?} not supported (expected {SUPPORTED_SCHEMA})"
-                ));
-            }
+            Some(v) if SUPPORTED_SCHEMAS.contains(&v) => Ok(()),
+            other => Err(format!(
+                "cache schema {other:?} not supported (expected {} to {})",
+                SUPPORTED_SCHEMAS.start(),
+                SUPPORTED_SCHEMAS.end()
+            )),
         }
-        Ok(())
     }
 
     pub fn with_fixed_now(mut self, now: DateTime<Utc>) -> Self {
@@ -493,7 +549,8 @@ impl SwoServer {
     #[tool(
         name = "list_products",
         description = "List the NOAA SWPC products in the local cache with their source URL, \
-                       retrieval time, age in minutes and number of replay snapshots. \
+                       retrieval times (first and most recent), age in minutes since the most \
+                       recent one and number of replay snapshots. \
                        Call this first to check what data is available and whether it is stale."
     )]
     pub async fn list_products(&self) -> Result<Json<ProductList>, String> {
@@ -514,9 +571,10 @@ impl SwoServer {
                 available: latest.is_some(),
                 source_url: latest.as_ref().map(|s| s.source_url.clone()),
                 retrieved_at: latest.as_ref().map(|s| rfc3339(s.retrieved_at)),
+                last_seen_at: latest.as_ref().map(|s| rfc3339(s.last_seen_at)),
                 age_minutes: latest
                     .as_ref()
-                    .map(|s| (now - s.retrieved_at).num_minutes()),
+                    .map(|s| (now - s.last_seen_at).num_minutes()),
                 snapshot_count,
             });
         }
@@ -573,6 +631,7 @@ impl SwoServer {
             product: product.to_string(),
             source_url: s.source_url.clone(),
             retrieved_at: rfc3339(s.retrieved_at),
+            last_seen_at: rfc3339(s.last_seen_at),
             payload_sha256: s.sha256.clone(),
             spacecraft: craft.to_string(),
         };

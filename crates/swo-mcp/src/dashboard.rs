@@ -23,9 +23,14 @@ use swo_core::parse::{bulletins, forecast_text, goes, kp, ovation, rtsw, scales,
 pub struct Source {
     pub product: String,
     pub source_url: String,
-    /// When the desktop app retrieved this product.
+    /// When the desktop app first retrieved this exact payload.
     pub retrieved_at: String,
-    /// Minutes between `retrieved_at` and now. Large values mean stale data.
+    /// The app's most recent fetch that returned the same payload. Later than
+    /// `retrieved_at` when the provider has published nothing new since (in a
+    /// replay, no later than the replay time).
+    pub last_seen_at: String,
+    /// Minutes between `last_seen_at` and now. Large values mean stale data;
+    /// an unchanged feed that the app keeps fetching stays near zero.
     pub retrieved_age_minutes: i64,
 }
 
@@ -215,7 +220,8 @@ pub struct Dashboard {
     /// Changes whenever any underlying product changes. Reports record the
     /// fingerprint they were written from, so staleness is detectable.
     pub data_fingerprint: String,
-    /// Age in minutes of the oldest product retrieval feeding this dashboard.
+    /// Age in minutes of the oldest product retrieval feeding this dashboard,
+    /// counted from each product's most recent fetch (`last_seen_at`).
     pub oldest_retrieval_age_minutes: Option<i64>,
     /// Age in minutes of the real-time (1-minute solar wind) retrieval: how old
     /// "now" is. Monthly products such as the solar cycle are legitimately older.
@@ -276,13 +282,18 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
-    /// Newest snapshot of `product`; records it in the fingerprint and freshness.
+    /// Latest snapshot of `product`; records it in the fingerprint and freshness.
+    ///
+    /// Freshness counts from `last_seen_at`: measured from `retrieved_at`, a
+    /// healthy feed with nothing new to say (`alerts` on a quiet week) would
+    /// look days stale. The fingerprint is the payload hash alone, so a
+    /// re-fetch of unchanged bytes does not put a saved report out of date.
     fn load(&mut self, product: &str) -> Option<Snapshot> {
         match snapshot_at(self.conn, product, None) {
             Ok(Some(s)) => {
                 self.hasher.update(product.as_bytes());
                 self.hasher.update(s.sha256.as_bytes());
-                let age = (self.now - s.retrieved_at).num_minutes();
+                let age = (self.now - s.last_seen_at).num_minutes();
                 self.oldest = Some(self.oldest.map_or(age, |o| o.max(age)));
                 Some(s)
             }
@@ -303,7 +314,8 @@ impl Builder<'_> {
             product: product.to_string(),
             source_url: s.source_url.clone(),
             retrieved_at: rfc3339(s.retrieved_at),
-            retrieved_age_minutes: (self.now - s.retrieved_at).num_minutes(),
+            last_seen_at: rfc3339(s.last_seen_at),
+            retrieved_age_minutes: (self.now - s.last_seen_at).num_minutes(),
         }
     }
 
@@ -433,8 +445,9 @@ impl Builder<'_> {
         };
         let now = self.now;
         // NOAA labels the remainder of the current UTC day "estimated" too, so an
-        // interval only counts as having happened if it began before the retrieval.
-        let reference = now.min(snap.retrieved_at);
+        // interval only counts as having happened if it began before the retrieval:
+        // the most recent one, when NOAA was still serving this same payload.
+        let reference = now.min(snap.last_seen_at);
         let past = || {
             intervals
                 .iter()

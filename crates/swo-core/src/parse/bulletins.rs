@@ -8,17 +8,20 @@
 //! evaluation time. Rules enforced here (spec §13A):
 //!
 //! - A warning stops being active when its stated validity passes.
-//! - `CANCEL WARNING` and `EXTENDED WARNING` bodies reference the serial
-//!   number they act on; that reference is honoured.
-//! - `THIS SUPERSEDES ANY/ALL PRIOR WATCHES IN EFFECT` supersedes earlier
-//!   watches of the same message code.
+//! - A watch prints no `Valid To`; it covers the UTC days named on its
+//!   `Highest Storm Level Predicted by Day` line and expires when the last of
+//!   them ends.
+//! - `CANCEL WARNING` / `CANCEL WATCH` and `EXTENDED WARNING` bodies reference
+//!   the serial number they act on; that reference is honoured.
+//! - `THIS SUPERSEDES ANY/ALL PRIOR WATCHES IN EFFECT` supersedes every
+//!   earlier geomagnetic watch, whatever its level (`WATA20`, `WATA30`, ...).
 //! - ALERT / SUMMARY bodies state no validity window and are recorded as
 //!   point-in-time `Issued` records, never as conditions "in effect".
 //! - A missing bulletin is never evidence of quiet conditions.
 
-use super::{ParseError, parse_swpc_time};
+use super::{ParseError, date_near_issue, month_number, parse_swpc_time};
 use crate::model::{ForecastRecord, ForecastStatus, NoaaScale, ScaleDomain};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Days, NaiveTime, Utc};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
@@ -114,15 +117,27 @@ fn parse_scale(body: &str) -> Option<NoaaScale> {
     None
 }
 
+/// Headline shown when a body has neither a recognised keyword line nor any
+/// colon-free line to fall back on.
+const PLACEHOLDER_HEADLINE: &str = "Space weather bulletin";
+
 fn headline(body: &str) -> String {
     // The first line beginning with a recognised keyword is the human headline.
-    const KEYS: [&str; 6] = [
+    // Compound keywords come before the bare word they end in, so that the
+    // list still reads correctly if the match is ever loosened from "line
+    // starts with" to "line contains".
+    const KEYS: [&str; 11] = [
+        "CANCEL WATCH:",
+        "CANCEL WARNING:",
+        "CANCEL ALERT:",
+        "CANCEL SUMMARY:",
+        "EXTENDED WARNING:",
+        "EXTENDED ALERT:",
+        "CONTINUED ALERT:",
         "WATCH:",
         "WARNING:",
         "ALERT:",
         "SUMMARY:",
-        "EXTENDED WARNING:",
-        "CANCEL WARNING:",
     ];
     body.lines()
         .map(|l| l.trim())
@@ -132,7 +147,7 @@ fn headline(body: &str) -> String {
             body.lines()
                 .map(|l| l.trim())
                 .find(|l| !l.is_empty() && !l.contains(':'))
-                .unwrap_or("Space weather bulletin")
+                .unwrap_or(PLACEHOLDER_HEADLINE)
                 .to_string()
         })
 }
@@ -145,13 +160,47 @@ fn kind_of(headline: &str) -> BulletinKind {
         BulletinKind::Watch
     } else if h.contains("WARNING") {
         BulletinKind::Warning
-    } else if h.starts_with("ALERT") {
+    } else if h.starts_with("ALERT")
+        || h.starts_with("CONTINUED ALERT")
+        || h.starts_with("EXTENDED ALERT")
+    {
+        // A continued/extended alert restates an observed condition; like the
+        // original it is a point-in-time record with no validity window.
         BulletinKind::Alert
     } else if h.starts_with("SUMMARY") {
         BulletinKind::Summary
     } else {
         BulletinKind::Other
     }
+}
+
+/// End of the period a watch covers.
+///
+/// A watch has no `Valid To` field. Its period is the UTC days named on the
+/// line after `Highest Storm Level Predicted by Day:`, e.g.
+/// `Sep 06:  None (Below G1)   Sep 07:  None (Below G1)   Sep 08:  G1 (Minor)`.
+/// The watch stops being in effect when the last named day ends, so this is
+/// 00:00 UTC of the following day. The days carry no year; it comes from the
+/// issue time, rolling over New Year the same way the forecast tables do.
+///
+/// `None` when the line is absent or names no readable day: the period is
+/// then unknown, and no end is invented for it.
+fn watch_period_end(body: &str, issued_at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let mut lines = body.lines().map(str::trim);
+    lines.find(|l| l.starts_with("Highest Storm Level Predicted by Day:"))?;
+    let days_line = lines.next()?;
+    let toks: Vec<&str> = days_line.split_whitespace().collect();
+    let last_day = toks
+        .windows(2)
+        .filter_map(|w| {
+            // Only `Mon DD:` introduces a day; the colon keeps a level
+            // description from ever being read as a date.
+            let day = w[1].strip_suffix(':')?.parse::<u32>().ok()?;
+            date_near_issue(month_number(w[0])?, day, issued_at.date_naive())
+        })
+        .max()?;
+    let next_midnight = last_day.checked_add_days(Days::new(1))?;
+    Some(next_midnight.and_time(NaiveTime::MIN).and_utc())
 }
 
 /// Parse one bulletin body plus its envelope timestamp.
@@ -178,6 +227,11 @@ pub fn parse_one(
         .transpose()?;
 
     let head = headline(&body);
+    let kind = kind_of(&head);
+    let valid_to = match kind {
+        BulletinKind::Watch => valid_to.or_else(|| watch_period_end(&body, issued_at)),
+        _ => valid_to,
+    };
     Ok(Bulletin {
         product_id: product_id.to_string(),
         message_code: field(&body, "Space Weather Message Code:").map(str::to_string),
@@ -185,7 +239,7 @@ pub fn parse_one(
         issued_at,
         valid_from,
         valid_to,
-        kind: kind_of(&head),
+        kind,
         headline: head,
         scale: parse_scale(&body),
         cancels_serial: field(&body, "Cancel Serial Number:").map(str::to_string),
@@ -219,14 +273,14 @@ pub fn resolve_statuses(bulletins: &[Bulletin], now: DateTime<Utc>) -> Vec<Forec
         .iter()
         .filter_map(|o| Some((o.message_code_family(), o.extends_serial.as_deref()?)))
         .collect();
-    // Latest issue time of a superseding watch, per family.
+    // Latest issue time of a superseding watch, per watch family.
     let mut superseding_watch: HashMap<String, DateTime<Utc>> = HashMap::new();
     for o in bulletins
         .iter()
         .filter(|o| o.kind == BulletinKind::Watch && o.supersedes_prior)
     {
         superseding_watch
-            .entry(o.message_code_family())
+            .entry(o.watch_family())
             .and_modify(|t| *t = (*t).max(o.issued_at))
             .or_insert(o.issued_at);
     }
@@ -244,7 +298,7 @@ pub fn resolve_statuses(bulletins: &[Bulletin], now: DateTime<Utc>) -> Vec<Forec
             .is_some_and(|serial| extends.contains(&(family.clone(), serial)));
         let superseded_by_later_watch = b.kind == BulletinKind::Watch
             && superseding_watch
-                .get(&family)
+                .get(&b.watch_family())
                 .is_some_and(|latest| *latest > b.issued_at);
 
         let status = if cancelled {
@@ -256,7 +310,10 @@ pub fn resolve_statuses(bulletins: &[Bulletin], now: DateTime<Utc>) -> Vec<Forec
                 (_, Some(to)) if now > to => ForecastStatus::Expired,
                 (Some(from), _) if now < from => ForecastStatus::Active, // issued ahead of its window
                 (_, Some(_)) => ForecastStatus::Active,
-                // No validity window stated: a point-in-time record.
+                // No validity window stated: a point-in-time record, except
+                // a watch whose covered days could not be read. That one is
+                // still a watch in effect, ended only by a later watch or a
+                // cancellation.
                 (_, None) => match b.kind {
                     BulletinKind::Watch => ForecastStatus::Active,
                     _ => ForecastStatus::Issued,
@@ -298,6 +355,20 @@ impl Bulletin {
                 .unwrap_or(code)
                 .to_string(),
             None => self.product_id.clone(),
+        }
+    }
+
+    /// Scope of `THIS SUPERSEDES ANY/ALL PRIOR WATCHES IN EFFECT`.
+    ///
+    /// Geomagnetic watches are issued under one code per predicted level
+    /// (`WATA20` for G1, `WATA30` for G2, ...), and the statement means all of
+    /// them: a later G1 watch replaces an earlier G2 watch. So every `WATA*`
+    /// code is one family here, unlike cancellations and extensions, which
+    /// name a serial number that is only unique within a single code.
+    fn watch_family(&self) -> String {
+        match &self.message_code {
+            Some(code) if code.starts_with("WATA") => "WATA".to_string(),
+            _ => self.message_code_family(),
         }
     }
 }
@@ -383,6 +454,233 @@ mod tests {
             .find(|r| r.serial.as_ref() == Some(&target) && r.product_id.starts_with("WAR"))
             .expect("the cancelled warning is present in the fixture");
         assert_eq!(cancelled.status, ForecastStatus::Cancelled);
+    }
+
+    fn watch_body(code: &str, serial: u32, issued: &str, days: &str, supersedes: bool) -> String {
+        let supersede = if supersedes {
+            "THIS SUPERSEDES ANY/ALL PRIOR WATCHES IN EFFECT\n"
+        } else {
+            ""
+        };
+        format!(
+            "Space Weather Message Code: {code}\r\nSerial Number: {serial}\r\nIssue Time: {issued} UTC\r\n\r\n\
+             WATCH: Geomagnetic Storm Category G1 Predicted \nHighest Storm Level Predicted by Day:\n\
+             {days}\n{supersede}Comment: \r\n"
+        )
+    }
+
+    fn watch(code: &str, serial: u32, issued: &str, days: &str, supersedes: bool) -> Bulletin {
+        let body = watch_body(code, serial, issued, days, supersedes);
+        parse_one("TEST", "2026-01-01 00:00:00.000", &body).unwrap()
+    }
+
+    #[test]
+    fn no_captured_watch_is_active_after_its_last_covered_day() {
+        let b = parse(ALERTS).unwrap();
+        let now = at(2026, 9, 6, 18, 5);
+        let recs = resolve_statuses(&b, now);
+        let watches: Vec<_> = recs
+            .iter()
+            .filter(|r| r.headline.starts_with("WATCH:"))
+            .collect();
+        assert!(watches.len() >= 4, "fixture has several watches");
+        for w in &watches {
+            let to = w
+                .valid_to
+                .unwrap_or_else(|| panic!("watch {:?} has no covered period", w.serial));
+            assert!(
+                w.status != ForecastStatus::Active || now <= to,
+                "watch {} {:?} covering up to {to} is still active at {now}",
+                w.product_id,
+                w.serial
+            );
+        }
+        // The G2 watch for Aug 27-29 is the one that used to stay active.
+        let g2 = watches
+            .iter()
+            .find(|w| w.product_id == "WATA30")
+            .expect("fixture has the WATA30 watch");
+        assert_eq!(g2.valid_to, Some(at(2026, 8, 30, 0, 0)));
+        assert_ne!(g2.status, ForecastStatus::Active);
+        // Only the watch issued that morning for Sep 06-08 is in effect.
+        let active: Vec<_> = watches
+            .iter()
+            .filter(|w| w.status == ForecastStatus::Active)
+            .map(|w| w.serial.as_deref())
+            .collect();
+        assert_eq!(active, [Some("1122")]);
+    }
+
+    #[test]
+    fn a_watch_expires_when_its_last_named_utc_day_ends() {
+        let days = "Aug 27:  G1 (Minor)   Aug 28:  G2 (Moderate)   Aug 29:  G2 (Moderate)   ";
+        let w = watch("WATA30", 280, "2026 Aug 26 1636", days, true);
+        assert_eq!(w.valid_from, None, "a watch states no start");
+        assert_eq!(w.valid_to, Some(at(2026, 8, 30, 0, 0)));
+        // Alone, so nothing but the covered period can end it.
+        let set = vec![w];
+        let status = |now| resolve_statuses(&set, now)[0].status;
+        assert_eq!(status(at(2026, 8, 26, 17, 0)), ForecastStatus::Active);
+        assert_eq!(status(at(2026, 8, 29, 23, 59)), ForecastStatus::Active);
+        assert_eq!(status(at(2026, 8, 30, 0, 1)), ForecastStatus::Expired);
+        assert_eq!(status(at(2026, 9, 6, 18, 5)), ForecastStatus::Expired);
+    }
+
+    #[test]
+    fn a_watch_issued_in_december_for_january_days_ends_in_the_new_year() {
+        let days = "Dec 31:  None (Below G1)   Jan 01:  G1 (Minor)   Jan 02:  G1 (Minor)   ";
+        let w = watch("WATA20", 9, "2026 Dec 30 1200", days, false);
+        assert_eq!(w.valid_to, Some(at(2027, 1, 3, 0, 0)));
+    }
+
+    #[test]
+    fn a_watch_with_an_unreadable_day_line_gets_no_invented_period() {
+        let w = watch("WATA20", 9, "2026 Sep 06 1212", "to be advised", false);
+        assert_eq!(w.valid_to, None);
+        let recs = resolve_statuses(&[w], at(2026, 9, 6, 18, 0));
+        assert_eq!(recs[0].status, ForecastStatus::Active);
+
+        // A level description is never mistaken for a date.
+        let w = watch(
+            "WATA20",
+            9,
+            "2026 Sep 06 1212",
+            "May 40:  G1   Sep 31:  G1",
+            false,
+        );
+        assert_eq!(w.valid_to, None);
+    }
+
+    #[test]
+    fn a_later_watch_supersedes_prior_watches_of_every_geomagnetic_level() {
+        let g2 = watch(
+            "WATA30",
+            280,
+            "2026 Sep 05 1636",
+            "Sep 06:  G1 (Minor)   Sep 07:  G2 (Moderate)   Sep 08:  G2 (Moderate)",
+            true,
+        );
+        let g1 = watch(
+            "WATA20",
+            1122,
+            "2026 Sep 06 1212",
+            "Sep 06:  None (Below G1)   Sep 07:  None (Below G1)   Sep 08:  G1 (Minor)",
+            true,
+        );
+        // Both still inside their covered days, so only supersession can
+        // retire the G2 watch.
+        let recs = resolve_statuses(&[g2, g1], at(2026, 9, 6, 18, 5));
+        assert_eq!(recs[0].status, ForecastStatus::Superseded);
+        assert_eq!(recs[1].status, ForecastStatus::Active);
+    }
+
+    #[test]
+    fn a_cancelled_watch_is_marked_cancelled() {
+        let b = parse(ALERTS).unwrap();
+        let cancel = b
+            .iter()
+            .find(|x| x.headline.starts_with("CANCEL WATCH:"))
+            .expect("fixture has a watch cancellation");
+        assert_eq!(cancel.kind, BulletinKind::Cancellation);
+        assert_eq!(cancel.cancels_serial.as_deref(), Some("1119"));
+        assert_eq!(
+            cancel.valid_to, None,
+            "a cancellation covers no period of its own"
+        );
+
+        for now in [cancel.issued_at, at(2026, 9, 6, 18, 5)] {
+            let recs = resolve_statuses(&b, now);
+            let target = recs
+                .iter()
+                .find(|r| r.product_id == "WATA20" && r.serial.as_deref() == Some("1119"))
+                .expect("the cancelled watch is present in the fixture");
+            assert_eq!(target.status, ForecastStatus::Cancelled);
+            let notice = recs
+                .iter()
+                .find(|r| r.serial.as_deref() == Some("1120"))
+                .unwrap();
+            assert_eq!(notice.status, ForecastStatus::Issued);
+        }
+    }
+
+    #[test]
+    fn a_cancellation_only_reaches_the_serial_of_its_own_message_code() {
+        // Serial numbers are per code: cancelling WATA20 #7 leaves WATA30 #7 alone.
+        let days = "Sep 06:  G1 (Minor)   Sep 07:  G1 (Minor)   Sep 08:  G1 (Minor)";
+        let g1 = watch("WATA20", 7, "2026 Sep 05 1200", days, false);
+        let g2 = watch("WATA30", 7, "2026 Sep 05 1300", days, false);
+        let cancel = parse_one(
+            "TEST",
+            "2026-09-06 12:00:00.000",
+            "Space Weather Message Code: WATA20\nSerial Number: 8\nIssue Time: 2026 Sep 06 1200 UTC\n\nCANCEL WATCH: Geomagnetic Storm Category G1 Predicted\nCancel Serial Number: 7\n",
+        )
+        .unwrap();
+        let recs = resolve_statuses(&[g1, g2, cancel], at(2026, 9, 6, 13, 0));
+        assert_eq!(recs[0].status, ForecastStatus::Cancelled);
+        assert_eq!(recs[1].status, ForecastStatus::Active);
+    }
+
+    #[test]
+    fn headlines_come_from_the_keyword_line_not_a_comment_or_the_placeholder() {
+        let b = parse(ALERTS).unwrap();
+        assert!(
+            b.iter().all(|x| x.headline != "CME arrival 11AUG"),
+            "a forecaster comment is not a headline"
+        );
+        assert!(b.iter().all(|x| x.headline != PLACEHOLDER_HEADLINE));
+        assert!(
+            b.iter().all(|x| x.kind != BulletinKind::Other),
+            "every captured bulletin is of a recognised kind"
+        );
+
+        let continued: Vec<_> = b
+            .iter()
+            .filter(|x| x.text.contains("CONTINUED ALERT:"))
+            .collect();
+        assert!(!continued.is_empty(), "fixture has continued alerts");
+        for c in continued {
+            assert_eq!(
+                c.headline,
+                "CONTINUED ALERT: Electron 2MeV Integral Flux exceeded 1,000pfu"
+            );
+            assert_eq!(c.kind, BulletinKind::Alert);
+        }
+    }
+
+    #[test]
+    fn every_bulletin_keyword_maps_to_its_kind() {
+        let cases = [
+            ("WATCH: x", BulletinKind::Watch),
+            ("WARNING: x", BulletinKind::Warning),
+            ("EXTENDED WARNING: x", BulletinKind::Warning),
+            ("ALERT: x", BulletinKind::Alert),
+            ("CONTINUED ALERT: x", BulletinKind::Alert),
+            ("EXTENDED ALERT: x", BulletinKind::Alert),
+            ("SUMMARY: x", BulletinKind::Summary),
+            ("CANCEL WATCH: x", BulletinKind::Cancellation),
+            ("CANCEL WARNING: x", BulletinKind::Cancellation),
+            ("CANCEL ALERT: x", BulletinKind::Cancellation),
+            ("CANCEL SUMMARY: x", BulletinKind::Cancellation),
+        ];
+        for (line, kind) in cases {
+            let body = format!(
+                "Serial Number: 1\nIssue Time: 2026 Sep 06 1200 UTC\n\n{line}\nfree text comment\n"
+            );
+            let b = parse_one("TEST", "2026-09-06 12:00:00.000", &body).unwrap();
+            assert_eq!(b.headline, line, "the whole keyword line is the headline");
+            assert_eq!(b.kind, kind, "{line}");
+        }
+    }
+
+    #[test]
+    fn continued_alerts_are_point_in_time_records() {
+        let b = parse(ALERTS).unwrap();
+        let recs = resolve_statuses(&b, at(2026, 9, 6, 18, 5));
+        assert!(
+            recs.iter()
+                .filter(|r| r.headline.starts_with("CONTINUED ALERT:"))
+                .all(|r| r.status == ForecastStatus::Issued)
+        );
     }
 
     #[test]

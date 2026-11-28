@@ -143,7 +143,15 @@ impl Product {
     /// routinely lag a few minutes behind the wall clock, and calling that
     /// "stale" would cry wolf on every panel.
     pub fn stale_after_seconds(self) -> i64 {
-        (self.poll_seconds() * 10).max(600)
+        match self {
+            // The plain Kp estimate lists completed 3-hour intervals by their
+            // start time, and an interval is published only after it ends, so
+            // on a healthy feed the newest start is routinely three to six
+            // hours old. (The combined product stamps the interval in progress
+            // and is covered by the general rule.)
+            Product::PlanetaryKp => 8 * 3600,
+            _ => (self.poll_seconds() * 10).max(600),
+        }
     }
 
     /// Whether freshness is judged by the newest item in the product or by the
@@ -153,6 +161,27 @@ impl Product {
     /// something to say. Judging them by the age of the newest bulletin would
     /// report a healthy feed as stale simply because nothing had happened —
     /// exactly the inference this application must never make.
+    /// Check that a response body is this product, by running the product's
+    /// own parser over it. A provider can answer 200 with a maintenance page or
+    /// a truncated body; such a response must not be stored over last-known-good.
+    pub fn validate(self, body: &str) -> Result<(), parse::ParseError> {
+        match self {
+            Product::SolarWindPlasma => parse::rtsw::parse_wind(body).map(drop),
+            Product::SolarWindMag => parse::rtsw::parse_mag(body).map(drop),
+            Product::GoesXray => parse::goes::parse_xrays(body).map(drop),
+            Product::GoesInstrumentSources => parse::goes::parse_instrument_sources(body).map(drop),
+            Product::PlanetaryKp => parse::kp::parse_kp(body).map(drop),
+            Product::PlanetaryKpForecast => parse::kp::parse_kp_forecast(body).map(drop),
+            Product::NoaaScales => parse::scales::parse(body).map(drop),
+            Product::Alerts => parse::bulletins::parse(body).map(drop),
+            Product::Aurora => parse::ovation::parse(body).map(drop),
+            Product::ThreeDayForecast => parse::forecast_text::parse_three_day(body).map(drop),
+            Product::ThreeDayGeomagForecast => parse::forecast_text::parse_geomag(body).map(drop),
+            Product::SolarCycleObserved => parse::solar_cycle::parse_observed(body).map(drop),
+            Product::SolarCyclePredicted => parse::solar_cycle::parse_predicted(body).map(drop),
+        }
+    }
+
     pub fn freshness_from_fetch(self) -> bool {
         matches!(
             self,
@@ -253,6 +282,18 @@ impl Fetcher {
             .copied()
             .unwrap_or_default()
             .may_attempt(now)
+    }
+
+    /// Count a response that arrived but could not be used (it failed
+    /// [`Product::validate`]) as a failure for backoff purposes. `fetch` has
+    /// already recorded it as a success, because the transport succeeded.
+    pub async fn record_unusable(&self, product: Product, now: DateTime<Utc>) {
+        self.backoff
+            .lock()
+            .await
+            .entry(product.key())
+            .or_default()
+            .record_failure(now, product.poll_seconds());
     }
 
     pub async fn fetch(

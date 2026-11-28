@@ -57,19 +57,86 @@ pub fn notify_dashboard_updated(handle: &AppHandle) {
 }
 
 /// Fetch one product and store it. Failures are recorded, never fatal: the
-/// previous snapshot stays in place as last-known-good. Returns whether a new
-/// snapshot was stored.
+/// previous snapshot stays in place as last-known-good and the product's
+/// status row says when and why the refresh failed. Returns whether the
+/// dashboard may have changed, i.e. whether an attempt was actually made.
 pub async fn refresh_product(state: &AppState, product: Product) -> bool {
     let now = Utc::now();
     if !state.fetcher.may_attempt(product, now).await {
         return false; // still backing off
     }
-    let Ok(outcome) = state.fetcher.fetch(product, now).await else {
-        return false;
+    let outcome = match state.fetcher.fetch(product, now).await {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            record_fetch_failure(state, product, now, e.to_string()).await;
+            return true;
+        }
     };
-    store_outcome(state, product, outcome.retrieved_at, outcome.body)
-        .await
-        .is_some()
+    ingest_response(state, product, outcome.retrieved_at, outcome.body).await;
+    true
+}
+
+/// Take a response body the provider answered with: check it is the product,
+/// store it, and clear or record the product's refresh failure accordingly.
+pub async fn ingest_response(state: &AppState, product: Product, now: DateTime<Utc>, body: String) {
+    // A 2xx answer is not yet a usable payload: a maintenance page or a
+    // truncated body must not be stored and promoted over last-known-good.
+    // Parsing megabytes of JSON is kept off the async runtime.
+    let checked = tokio::task::spawn_blocking(move || {
+        let verdict = product.validate(&body).map_err(|e| e.to_string());
+        (body, verdict)
+    })
+    .await;
+    let body = match checked {
+        Ok((body, Ok(()))) => body,
+        Ok((_, Err(detail))) => {
+            state.fetcher.record_unusable(product, now).await;
+            record_fetch_failure(
+                state,
+                product,
+                now,
+                format!("the provider's response could not be read ({detail})"),
+            )
+            .await;
+            return;
+        }
+        Err(e) => {
+            record_fetch_failure(
+                state,
+                product,
+                now,
+                format!("validation did not finish ({e})"),
+            )
+            .await;
+            return;
+        }
+    };
+    match store_outcome(state, product, now, body).await {
+        Some(_) => {
+            state.fetch_failures.write().await.remove(product.key());
+        }
+        None => {
+            record_fetch_failure(
+                state,
+                product,
+                now,
+                "the response could not be written to the local cache".into(),
+            )
+            .await
+        }
+    }
+}
+
+async fn record_fetch_failure(
+    state: &AppState,
+    product: Product,
+    at: DateTime<Utc>,
+    message: String,
+) {
+    state.fetch_failures.write().await.insert(
+        product.key().to_string(),
+        crate::snapshot::FetchFailure { at, message },
+    );
 }
 
 /// Persist a fetched body, promote it to the live set when it is not older
@@ -97,7 +164,7 @@ pub async fn store_outcome(
         let mut live = state.live.write().await;
         if live
             .get(product.key())
-            .is_none_or(|prior| prior.retrieved_at <= snapshot.retrieved_at)
+            .is_none_or(|prior| prior.last_seen_at <= snapshot.last_seen_at)
         {
             live.insert(product.key().to_string(), snapshot);
         }
@@ -175,6 +242,7 @@ pub async fn save_settings(
 ) -> CmdResult<Settings> {
     settings.alert.validate().map_err(describe)?;
     settings.validate_limits()?;
+    settings.validate_time_zone()?;
     let previous = state.settings.read().await.clone();
     // A changed alert configuration bumps the version, which resets the pending
     // evaluation window and stamps future episodes with the new configuration.
@@ -350,7 +418,11 @@ pub async fn evaluate_scenario(
         ..Default::default()
     };
     let mut steps = Vec::new();
-    for i in (5..=scenario.samples.len()).step_by(5) {
+    // Every fifth sample, and always the last one: a scenario whose length is
+    // not a multiple of five must still be evaluated to its end.
+    let len = scenario.samples.len();
+    let ends = (5..=len).step_by(5).chain((len % 5 != 0).then_some(len));
+    for i in ends {
         let window = &scenario.samples[..i];
         let at = window.last().expect("non-empty window").time;
         let e = alert::evaluate(window, &settings, &memory, &source, at);
@@ -463,15 +535,22 @@ pub struct SnapshotRef {
     pub retrieved_at: DateTime<Utc>,
 }
 
+/// Most snapshot references returned by one `list_snapshots` call.
+const MAX_SNAPSHOT_LIST: u32 = 1_000;
+
 #[tauri::command]
 pub async fn list_snapshots(
     state: State<'_, AppState>,
     product: String,
     limit: Option<u32>,
 ) -> CmdResult<Vec<SnapshotRef>> {
+    if !Product::ALL.iter().any(|p| p.key() == product) {
+        return Err(format!("unknown product {product}"));
+    }
+    let limit = limit.unwrap_or(48).min(MAX_SNAPSHOT_LIST);
     let store = state.store.lock().await;
     let rows = store
-        .snapshot_index(&product, limit.unwrap_or(48))
+        .snapshot_index(&product, limit)
         .map_err(|e| e.to_string())?;
     Ok(rows
         .into_iter()
@@ -494,20 +573,9 @@ pub async fn enter_replay(
     snapshot_ids: Vec<i64>,
 ) -> CmdResult<SharedDashboard> {
     let store = state.store.clone().lock_owned().await;
-    let payloads = tokio::task::spawn_blocking(move || {
-        let mut payloads = crate::snapshot::Payloads::new();
-        for id in snapshot_ids {
-            if let Ok(Some(s)) = store.snapshot_by_id(id) {
-                payloads.insert(s.product.clone(), s);
-            }
-        }
-        payloads
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    if payloads.is_empty() {
-        return Err("no stored snapshots matched the requested replay".into());
-    }
+    let payloads = tokio::task::spawn_blocking(move || replay_payloads(&store, &snapshot_ids))
+        .await
+        .map_err(|e| e.to_string())??;
     let label = payloads
         .values()
         .map(|s| s.retrieved_at)
@@ -521,6 +589,41 @@ pub async fn enter_replay(
         label,
     });
     Ok(state.dashboard().await)
+}
+
+/// Load the snapshots a replay was asked for. The request is honoured exactly
+/// or refused: an id that is missing, unreadable or a second snapshot of the
+/// same product is an error, because a replay silently assembled from fewer
+/// products than were asked for would look complete while not being so.
+fn replay_payloads(
+    store: &crate::store::Store,
+    snapshot_ids: &[i64],
+) -> CmdResult<crate::snapshot::Payloads> {
+    let mut payloads = crate::snapshot::Payloads::new();
+    for &id in snapshot_ids {
+        let snapshot = store
+            .snapshot_by_id(id)
+            .map_err(|e| format!("stored snapshot {id} could not be read: {e}"))?
+            .ok_or_else(|| format!("stored snapshot {id} no longer exists"))?;
+        let product = snapshot.product.clone();
+        if payloads.insert(product.clone(), snapshot).is_some() {
+            return Err(format!("replay names two snapshots of {product}"));
+        }
+    }
+    // The replayed instant is the newest first-retrieval among the selection.
+    // Anything the provider repeated after that moment is in the replay's
+    // future, so "last seen" is capped there: the replay then judges freshness
+    // as the running application would have at that instant.
+    let Some(instant) = payloads.values().map(|s| s.retrieved_at).max() else {
+        return Err("no stored snapshots matched the requested replay".into());
+    };
+    for snapshot in payloads.values_mut() {
+        snapshot.last_seen_at = snapshot
+            .last_seen_at
+            .min(instant)
+            .max(snapshot.retrieved_at);
+    }
+    Ok(payloads)
 }
 
 #[tauri::command]
@@ -563,16 +666,33 @@ pub async fn export_series(
 ) -> CmdResult<ExportPayload> {
     let dashboard = state.dashboard().await;
     let display_time_zone = state.settings.read().await.display_time_zone.clone();
+    build_export(&dashboard, display_time_zone, &series_keys, start, end)
+}
 
+/// Assemble an export from an already-taken dashboard snapshot.
+fn build_export(
+    dashboard: &crate::snapshot::Dashboard,
+    display_time_zone: String,
+    series_keys: &[String],
+    start: Option<DateTime<Utc>>,
+    end: Option<DateTime<Utc>>,
+) -> CmdResult<ExportPayload> {
+    if let (Some(from), Some(to)) = (start, end)
+        && from > to
+    {
+        return Err("the export range ends before it starts".into());
+    }
     let mut selected: Vec<Series> = Vec::new();
-    for key in &series_keys {
+    for key in series_keys {
         let Some(series) = dashboard.series.get(key) else {
             return Err(format!("unknown series {key}"));
         };
         let mut s = series.clone();
-        if let (Some(from), Some(to)) = (start, end) {
-            s.samples.retain(|o| o.time >= from && o.time <= to);
-        }
+        // Each bound applies on its own. The metadata below records whichever
+        // bounds were given, so a bound that was given must have been applied.
+        s.samples.retain(|o| {
+            start.is_none_or(|from| o.time >= from) && end.is_none_or(|to| o.time <= to)
+        });
         selected.push(s);
     }
     if selected.is_empty() {
@@ -1083,6 +1203,244 @@ mod tests {
             "a new clock bucket re-evaluates staleness"
         );
         assert_eq!(d.assembled_at, later);
+    }
+
+    fn fixture(name: &str) -> String {
+        let path = format!("{}/../fixtures/captured/{name}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    fn status_of(
+        d: &crate::snapshot::Dashboard,
+        product: Product,
+    ) -> swo_core::model::ProductStatus {
+        d.statuses
+            .iter()
+            .find(|s| s.product == product.key())
+            .cloned()
+            .unwrap_or_else(|| panic!("no status row for {}", product.key()))
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_response_does_not_replace_last_known_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path().join("config"), dir.path().join("data")).unwrap();
+        let t0 = Utc::now();
+        let wind = Product::SolarWindPlasma;
+        ingest_response(&state, wind, t0, fixture("rtsw_wind_1m.json")).await;
+        assert!(state.fetch_failures.read().await.is_empty());
+
+        // The provider answers 200 with a maintenance page.
+        let t1 = t0 + Duration::minutes(1);
+        ingest_response(&state, wind, t1, "<html>Service unavailable</html>".into()).await;
+
+        let d = state.live_dashboard(t1).await;
+        assert!(
+            d.series.contains_key("noaa-swpc:rtsw_wind_1m:proton_speed"),
+            "the last good series is still shown"
+        );
+        let s = status_of(&d, wind);
+        assert_eq!(s.state, swo_core::model::FeedState::Error);
+        let message = s.message.expect("the failure is explained");
+        assert!(message.contains("could not be read"), "{message}");
+        assert_eq!(s.last_success, Some(t0), "last success is the good fetch");
+        let store = state.store.lock().await;
+        assert_eq!(
+            store.snapshot_count().unwrap(),
+            1,
+            "the bad body is not stored"
+        );
+        assert!(
+            store
+                .latest_snapshot(wind.key())
+                .unwrap()
+                .unwrap()
+                .payload
+                .starts_with('['),
+            "a restart would still hydrate the good payload"
+        );
+        drop(store);
+        assert!(
+            !state.fetcher.may_attempt(wind, t1).await,
+            "an unusable response backs off like any other failure"
+        );
+
+        // The next good response clears the failure.
+        let t2 = t1 + Duration::minutes(5);
+        ingest_response(&state, wind, t2, fixture("rtsw_wind_1m.json")).await;
+        let d = state.live_dashboard(t2).await;
+        let s = status_of(&d, wind);
+        assert!(s.message.is_none());
+        assert_eq!(s.last_success, Some(t2));
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_is_reported_on_the_cached_dashboard_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path().join("config"), dir.path().join("data")).unwrap();
+        let now = Utc::now();
+        ingest_response(
+            &state,
+            Product::NoaaScales,
+            now,
+            fixture("noaa_scales.json"),
+        )
+        .await;
+        let before = state.live_dashboard(now).await;
+        assert_eq!(
+            status_of(&before, Product::NoaaScales).state,
+            swo_core::model::FeedState::Ok
+        );
+        // Same payloads, same clock bucket: only the failure is new.
+        record_fetch_failure(
+            &state,
+            Product::NoaaScales,
+            now,
+            "provider returned HTTP 503".into(),
+        )
+        .await;
+        let after = state.live_dashboard(now).await;
+        let s = status_of(&after, Product::NoaaScales);
+        assert_eq!(s.state, swo_core::model::FeedState::Error);
+        assert!(s.message.unwrap().contains("HTTP 503"));
+        assert!(!after.scales.is_empty(), "previous data is retained");
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_payload_fetched_again_keeps_an_event_driven_feed_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path().join("config"), dir.path().join("data")).unwrap();
+        let first = Utc::now() - Duration::hours(6);
+        let again = first + Duration::hours(6);
+        ingest_response(&state, Product::Alerts, first, fixture("alerts.json")).await;
+        let stale = state.live_dashboard(again).await;
+        assert_eq!(
+            status_of(&stale, Product::Alerts).state,
+            swo_core::model::FeedState::Stale,
+            "six hours with no successful fetch is stale"
+        );
+        // The provider answers again with the very same bytes.
+        ingest_response(&state, Product::Alerts, again, fixture("alerts.json")).await;
+        let fresh = state.live_dashboard(again).await;
+        let s = status_of(&fresh, Product::Alerts);
+        assert_eq!(s.state, swo_core::model::FeedState::Ok);
+        assert_eq!(s.last_success, Some(again));
+        assert_eq!(state.store.lock().await.snapshot_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn every_product_rejects_a_body_that_is_not_the_product() {
+        for product in Product::ALL {
+            for bad in ["<html>maintenance</html>", "", "{\"truncated\": "] {
+                assert!(
+                    product.validate(bad).is_err(),
+                    "{} accepted {bad:?}",
+                    product.key()
+                );
+            }
+        }
+        assert!(Product::Alerts.validate(&fixture("alerts.json")).is_ok());
+        assert!(
+            Product::ThreeDayGeomagForecast
+                .validate(&fixture("3-day-geomag-forecast.txt"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_replay_is_loaded_exactly_as_asked_or_refused() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let t0 = Utc::now() - Duration::hours(2);
+        let wind_a = store
+            .put_snapshot("rtsw_wind_1m", "https://x", t0, "[a]")
+            .unwrap();
+        let wind_b = store
+            .put_snapshot(
+                "rtsw_wind_1m",
+                "https://x",
+                t0 + Duration::minutes(1),
+                "[b]",
+            )
+            .unwrap();
+        let mag = store
+            .put_snapshot("rtsw_mag_1m", "https://y", t0 + Duration::minutes(2), "[m]")
+            .unwrap();
+        // The wind payload was seen again long after the replayed instant.
+        store
+            .put_snapshot("rtsw_wind_1m", "https://x", t0 + Duration::hours(1), "[a]")
+            .unwrap();
+
+        let ok = replay_payloads(&store, &[wind_a.id, mag.id]).unwrap();
+        assert_eq!(ok.len(), 2);
+        assert_eq!(
+            ok["rtsw_wind_1m"].last_seen_at, mag.retrieved_at,
+            "a replay never borrows a later sighting from its own future"
+        );
+        assert!(
+            replay_payloads(&store, &[wind_a.id, 9_999])
+                .unwrap_err()
+                .contains("9999"),
+            "a missing snapshot refuses the replay instead of shrinking it"
+        );
+        assert!(
+            replay_payloads(&store, &[wind_a.id, wind_b.id])
+                .unwrap_err()
+                .contains("two snapshots")
+        );
+        assert!(replay_payloads(&store, &[]).is_err());
+    }
+
+    #[test]
+    fn an_export_applies_each_bound_it_reports() {
+        let now = demo::captured_at();
+        let d = crate::snapshot::assemble(Mode::Demo, &demo::payloads(), now, "demo".into());
+        let key = "noaa-swpc:rtsw_wind_1m:proton_speed".to_string();
+        let all = build_export(&d, "UTC".into(), std::slice::from_ref(&key), None, None).unwrap();
+        let cut = all.metadata.selection_start + Duration::hours(2);
+        let count = |p: &ExportPayload| p.csv.lines().count();
+
+        let from = build_export(
+            &d,
+            "UTC".into(),
+            std::slice::from_ref(&key),
+            Some(cut),
+            None,
+        )
+        .unwrap();
+        assert_eq!(from.metadata.selection_start, cut);
+        assert!(count(&from) < count(&all), "a start bound alone is applied");
+
+        let until = build_export(
+            &d,
+            "UTC".into(),
+            std::slice::from_ref(&key),
+            None,
+            Some(cut),
+        )
+        .unwrap();
+        assert_eq!(until.metadata.selection_end, cut);
+        assert!(count(&until) < count(&all), "an end bound alone is applied");
+        assert_eq!(
+            count(&from) + count(&until) - count(&all),
+            // The header line is in all three; a sample exactly on the cut is in two.
+            1 + d.series[&key]
+                .samples
+                .iter()
+                .filter(|o| o.time == cut)
+                .count()
+        );
+
+        assert!(
+            build_export(
+                &d,
+                "UTC".into(),
+                std::slice::from_ref(&key),
+                Some(cut),
+                Some(cut - Duration::hours(1))
+            )
+            .unwrap_err()
+            .contains("ends before it starts")
+        );
     }
 
     #[test]

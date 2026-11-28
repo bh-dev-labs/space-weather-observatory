@@ -52,7 +52,13 @@ A window (persistence or clearance) is **adequately covered** when:
 Not adequate → *insufficient recent data*; nothing is asserted. Newest sample older than
 `stale_after_minutes` → *stale feed*; evaluation pauses. In both cases an open episode is
 **retained unchanged** — stopping observations never implies a condition ended. After a
-long gap or a spacecraft change, fresh coverage must accumulate before persistence is asserted.
+long gap, fresh coverage must accumulate before persistence is asserted.
+
+The evaluator does not compare source identity between passes. It judges whichever
+samples it is given by the coverage rules above, and records the product and spacecraft
+that supplied them on the episode at the moment it qualifies. A spacecraft change
+therefore resets nothing by itself: it delays an assertion only if the new stream's
+samples leave the window inadequately covered.
 
 ## State model
 
@@ -75,7 +81,10 @@ active conditions remain discoverable ("A dismissed alert condition is still act
 source_product, source_spacecraft, settings_version, rule_version, acknowledged,
 cleared_at, clearance_evidence (coverage)`. Persisted in SQLite (`alert_memory`), reconciled
 against fresh data on launch — an old banner is never resurrected just because the app
-started. Provider corrections update `peak_speed` in place without a new banner.
+started. While an episode is open, `peak_speed` is recomputed from the current samples on
+every pass, so a provider revision that raises the peak updates it in place without a new
+banner; a recorded peak is never lowered. At most the 200 most recent completed episodes
+are kept.
 
 ## Example episodes (from `src-tauri/src/demo.rs`, synthetic and labelled)
 

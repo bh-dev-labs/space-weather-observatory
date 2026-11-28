@@ -16,12 +16,12 @@ pub mod store;
 use chrono::Utc;
 use std::path::PathBuf;
 use std::sync::Arc;
-use swo_core::alert::{AlertMemory, SourceIdentity};
+use swo_core::alert::AlertMemory;
 use tokio::sync::RwLock;
 
 use crate::providers::{Fetcher, Product};
 use crate::settings::Settings;
-use crate::snapshot::{Mode, Payloads, SharedDashboard};
+use crate::snapshot::{FetchFailures, Mode, Payloads, SharedDashboard};
 use crate::store::Store;
 
 /// Width of the clock bucket a cached live dashboard is valid for. Staleness
@@ -34,6 +34,12 @@ const DASHBOARD_CACHE_BUCKET_SECONDS: i64 = 60;
 struct CachedDashboard {
     /// Hash of every live payload hash, in product order.
     fingerprint: String,
+    /// When each live payload was last confirmed by its provider. A repeat
+    /// fetch of unchanged bytes moves this without changing the fingerprint,
+    /// and it is what turns a stale status row fresh again.
+    last_seen: Vec<chrono::DateTime<Utc>>,
+    /// The outstanding refresh failures the assembly reported.
+    failures: FetchFailures,
     /// `now`, bucketed to `DASHBOARD_CACHE_BUCKET_SECONDS`.
     bucket: i64,
     dashboard: SharedDashboard,
@@ -48,6 +54,9 @@ pub struct AppState {
     pub settings: RwLock<Settings>,
     /// Live payloads, one per product.
     pub live: RwLock<Payloads>,
+    /// Products whose most recent refresh failed, with when and why. An entry
+    /// is removed by the product's next successful refresh.
+    pub fetch_failures: RwLock<FetchFailures>,
     /// Live alert memory, persisted to the store on change.
     pub alert_memory: RwLock<AlertMemory>,
     /// Replay/demo state, kept strictly separate from live state so a replay
@@ -82,6 +91,7 @@ impl AppState {
             fetcher: Arc::new(Fetcher::new().map_err(|e| e.to_string())?),
             settings: RwLock::new(settings),
             live: RwLock::new(Payloads::new()),
+            fetch_failures: RwLock::new(FetchFailures::new()),
             alert_memory: RwLock::new(memory),
             replay: RwLock::new(None),
             dashboard_cache: std::sync::Mutex::new(None),
@@ -97,24 +107,6 @@ impl AppState {
             if let Ok(Some(snapshot)) = store.latest_snapshot(product.key()) {
                 live.insert(product.key().to_string(), snapshot);
             }
-        }
-    }
-
-    /// Identity of the stream currently feeding the detector.
-    pub async fn wind_source(&self) -> SourceIdentity {
-        let live = self.live.read().await;
-        let spacecraft = live
-            .get(Product::SolarWindPlasma.key())
-            .and_then(|s| swo_core::parse::rtsw::parse_wind(&s.payload).ok())
-            .and_then(|streams| {
-                streams
-                    .iter()
-                    .find(|s| s.active)
-                    .map(|s| s.spacecraft.clone())
-            });
-        SourceIdentity {
-            product: Product::SolarWindPlasma.key().to_string(),
-            spacecraft,
         }
     }
 
@@ -134,11 +126,13 @@ impl AppState {
     ) -> SharedDashboard {
         // Replay and demo are evaluated at the dataset's own time. Using the
         // wall clock would make every stored product read as hours stale and
-        // would date a frozen snapshot against today.
+        // would date a frozen snapshot against today. The dataset's time is the
+        // last moment the provider was known to be saying any of this, which
+        // `enter_replay` has already capped at the replayed instant.
         let dataset_now = session
             .payloads
             .values()
-            .map(|s| s.retrieved_at)
+            .map(|s| s.last_seen_at)
             .max()
             .unwrap_or(now);
         snapshot::assemble(
@@ -163,27 +157,36 @@ impl AppState {
                 .collect::<Vec<_>>()
                 .join(""),
         );
+        // A refresh failure, or a repeat fetch of unchanged bytes, changes a
+        // status row without changing any payload, so both are part of the
+        // cache key alongside the payload fingerprint.
+        let last_seen: Vec<_> = live.values().map(|s| s.last_seen_at).collect();
+        let failures = self.fetch_failures.read().await.clone();
         if let Some(cached) = self.dashboard_cache.lock().unwrap().as_ref()
             && cached.fingerprint == fingerprint
             && cached.bucket == bucket
+            && cached.last_seen == last_seen
+            && cached.failures == failures
         {
             return cached.dashboard.clone();
         }
-        let dashboard: SharedDashboard =
-            snapshot::assemble(Mode::Live, &live, now, fingerprint.clone()).into();
+        let dashboard: SharedDashboard = snapshot::assemble_with_failures(
+            Mode::Live,
+            &live,
+            &failures,
+            now,
+            fingerprint.clone(),
+        )
+        .into();
         drop(live);
         *self.dashboard_cache.lock().unwrap() = Some(CachedDashboard {
             fingerprint,
+            last_seen,
+            failures,
             bucket,
             dashboard: dashboard.clone(),
         });
         dashboard
-    }
-
-    /// Drop the cached live dashboard. The fingerprint already catches payload
-    /// changes; this is for callers that know the cache is no longer wanted.
-    pub fn invalidate_dashboard_cache(&self) {
-        *self.dashboard_cache.lock().unwrap() = None;
     }
 }
 
@@ -281,11 +284,18 @@ fn restore_window_bounds(app: &mut tauri::App) {
     let visible = monitors.iter().any(|m| {
         let p = m.position();
         let s = m.size();
-        let (mx0, my0) = (p.x, p.y);
-        let (mx1, my1) = (p.x + s.width as i32, p.y + s.height as i32);
+        // Bounds come from a settings file the user can edit, so the sums are
+        // done in i64: `x + width` near `i32::MAX` must not overflow.
+        let (mx0, my0) = (i64::from(p.x), i64::from(p.y));
+        let (mx1, my1) = (mx0 + i64::from(s.width), my0 + i64::from(s.height));
+        let (bx0, by0) = (i64::from(bounds.x), i64::from(bounds.y));
+        let (bx1, by1) = (
+            bx0 + i64::from(bounds.width),
+            by0 + i64::from(bounds.height),
+        );
         // Require a meaningful overlap, not just a corner pixel.
-        let ox = (bounds.x + bounds.width as i32).min(mx1) - bounds.x.max(mx0);
-        let oy = (bounds.y + bounds.height as i32).min(my1) - bounds.y.max(my0);
+        let ox = bx1.min(mx1) - bx0.max(mx0);
+        let oy = by1.min(my1) - by0.max(my0);
         ox > 200 && oy > 150
     });
     if !visible || bounds.width < 960 || bounds.height < 640 {

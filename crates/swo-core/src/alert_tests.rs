@@ -213,7 +213,7 @@ fn clearance_then_new_crossing_creates_a_distinct_episode() {
     }
 }
 
-// --- Data quality, gaps, ordering, corrections --------------------------------
+// --- Data quality, gaps, ordering ----------------------------------------------
 
 #[test]
 fn duplicate_samples_do_not_manufacture_persistence() {
@@ -340,22 +340,6 @@ fn no_data_at_all_is_reported_as_such() {
     ));
 }
 
-#[test]
-fn retrospective_correction_updates_history_without_a_new_banner() {
-    let s = ramp(45, |m| if m >= 20 { 560.0 } else { 430.0 });
-    let e = eval(&s, &settings(), &mem(), 44);
-    let mut memory = e.memory;
-    let id = memory.open_episode.as_ref().unwrap().id.clone();
-    apply_correction(&mut memory, &id, 588.0);
-    assert_eq!(memory.open_episode.as_ref().unwrap().peak_speed_km_s, 588.0);
-
-    let again = eval(&s, &settings(), &memory, 44);
-    assert!(
-        !again.newly_active,
-        "a correction must not re-raise the banner"
-    );
-}
-
 // --- Dismissal, restart, settings ---------------------------------------------
 
 #[test]
@@ -473,6 +457,74 @@ fn disabling_stops_evaluation_and_keeps_history() {
     assert_eq!(e.state, AlertState::Disabled);
     assert_eq!(e.memory.history.len(), 1);
     assert!(e.memory.open_episode.is_none());
+}
+
+fn finished_episode(n: usize) -> Episode {
+    Episode {
+        id: format!("ep-old-{n}"),
+        qualified_onset: t(-10_000 + n as i64),
+        onset_speed_km_s: 600.0,
+        last_observation_time: t(-10_000 + n as i64),
+        last_speed_km_s: 600.0,
+        peak_speed_km_s: 600.0,
+        source_product: "rtsw_wind_1m".into(),
+        source_spacecraft: Some("SOLAR1".into()),
+        settings_version: 1,
+        rule_version: RULE_VERSION.into(),
+        acknowledged: true,
+        cleared_at: Some(t(-10_000 + n as i64)),
+        clearance_evidence: None,
+    }
+}
+
+#[test]
+fn history_is_capped_at_the_most_recent_episodes_when_one_is_appended() {
+    // A memory already at the cap (and one persisted before the cap existed,
+    // well over it) both end at exactly the cap after the next append.
+    for prior_len in [MAX_HISTORY_EPISODES, MAX_HISTORY_EPISODES + 50] {
+        let mut s = ramp(40, |m| if m >= 10 { 560.0 } else { 430.0 });
+        let mut memory = eval(&s, &settings(), &mem(), 39).memory;
+        let open_id = memory.open_episode.as_ref().unwrap().id.clone();
+        memory.history = (0..prior_len).map(finished_episode).collect();
+
+        s.extend((40..50).map(|m| speed_observation(t(m), Some(400.0), true)));
+        let e = eval(&s, &settings(), &memory, 49);
+        assert!(matches!(e.state, AlertState::Cleared { .. }));
+
+        let history = &e.memory.history;
+        assert_eq!(history.len(), MAX_HISTORY_EPISODES);
+        assert_eq!(
+            history.last().unwrap().id,
+            open_id,
+            "the episode just completed is kept, newest last"
+        );
+        assert_eq!(
+            history[0].id,
+            format!("ep-old-{}", prior_len + 1 - MAX_HISTORY_EPISODES),
+            "the oldest episodes are the ones dropped"
+        );
+    }
+}
+
+#[test]
+fn history_is_capped_when_an_open_episode_is_detached_by_disabling_or_a_settings_change() {
+    let s = ramp(45, |m| if m >= 20 { 700.0 } else { 430.0 });
+    let mut memory = eval(&s, &settings(), &mem(), 44).memory;
+    memory.history = (0..MAX_HISTORY_EPISODES).map(finished_episode).collect();
+
+    let mut off = settings();
+    off.enabled = false;
+    assert_eq!(
+        eval(&s, &off, &memory, 44).memory.history.len(),
+        MAX_HISTORY_EPISODES
+    );
+
+    let mut changed = settings();
+    changed.settings_version = 2;
+    assert_eq!(
+        eval(&s, &changed, &memory, 44).memory.history.len(),
+        MAX_HISTORY_EPISODES
+    );
 }
 
 // --- Settings validation ------------------------------------------------------

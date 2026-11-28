@@ -100,6 +100,15 @@ pub fn parse(payload: &str) -> Result<AuroraGrid, ParseError> {
                 detail: format!("grid cell {c:?} is outside lon 0..=359 / lat -90..=90"),
             });
         }
+        // The value is documented as a probability in percent. Anything else
+        // means the tuple order or the unit changed, and rendering it on a
+        // 0-100 scale would misstate the model.
+        if !(0.0..=100.0).contains(&c[2]) {
+            return Err(ParseError::Schema {
+                product: "ovation aurora",
+                detail: format!("grid cell {c:?} has an aurora value outside 0..=100 percent"),
+            });
+        }
         lon_max = lon_max.max(c[0] as i32);
         lat_min = lat_min.min(c[1] as i32);
         lat_max = lat_max.max(c[1] as i32);
@@ -265,6 +274,19 @@ mod tests {
         assert!(parse(&payload).is_err());
         let payload = grid_payload("[[0,-91,1]]");
         assert!(parse(&payload).is_err());
+    }
+
+    #[test]
+    fn an_aurora_value_outside_zero_to_one_hundred_percent_is_rejected() {
+        // A complete 1x1 grid, so only the value can be at fault.
+        assert!(parse(&grid_payload("[[0,0,100]]")).is_ok());
+        assert!(parse(&grid_payload("[[0,0,0]]")).is_ok());
+        assert!(parse(&grid_payload("[[0,0,100.5]]")).is_err());
+        assert!(parse(&grid_payload("[[0,0,-1]]")).is_err());
+        assert!(
+            parse(&grid_payload("[[0,0,5],[1,0,250]]")).is_err(),
+            "one bad cell rejects the grid rather than being clamped"
+        );
     }
 
     #[test]

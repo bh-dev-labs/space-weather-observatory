@@ -117,6 +117,7 @@ pub fn payloads() -> crate::snapshot::Payloads {
                     product: product.key().to_string(),
                     source_url: url.to_string(),
                     retrieved_at: captured_at(),
+                    last_seen_at: captured_at(),
                     sha256: sha256_hex(body),
                     payload: body.to_string(),
                 },

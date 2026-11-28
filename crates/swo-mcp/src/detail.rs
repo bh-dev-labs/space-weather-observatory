@@ -17,7 +17,9 @@ fn source(product: &str, s: &Snapshot, now: DateTime<Utc>) -> Source {
         product: product.to_string(),
         source_url: s.source_url.clone(),
         retrieved_at: rfc3339(s.retrieved_at),
-        retrieved_age_minutes: (now - s.retrieved_at).num_minutes(),
+        last_seen_at: rfc3339(s.last_seen_at),
+        // From the most recent fetch, so an unchanged feed does not look stale.
+        retrieved_age_minutes: (now - s.last_seen_at).num_minutes(),
     }
 }
 
@@ -89,7 +91,7 @@ pub fn kp_report(
     let retrieved = [&combined, &estimates]
         .into_iter()
         .flatten()
-        .map(|s| s.retrieved_at)
+        .map(|s| s.last_seen_at)
         .max();
     let reference = retrieved.map_or(now, |r| r.min(now));
     let pick = |kind: kp::KpKind, begun: bool| -> Vec<KpPoint> {

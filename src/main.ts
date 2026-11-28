@@ -6,15 +6,19 @@ import { openAlertExplanation, openAlertSettings, renderAlertBanner, setShowDism
 import { renderAuroraView } from "./aurora";
 import { ChartStack, renderChartExport, renderChartExportSvg } from "./chart";
 import { announce, button, clear, el } from "./dom";
-import { fmtUtc } from "./format";
+import { fmtUtc, localLabel } from "./format";
 import * as ipc from "./ipc";
 import { renderLearnView } from "./learn";
 import { buildPanels, renderMeaning, renderReadings, renderSidePanel, renderTimeline } from "./observatory";
 import { initUiScale, uiScale } from "./scale";
+import { openGeneralSettings } from "./settingsDialog";
 import { renderSourcesView } from "./sources";
-import { datasetNow, Store, type SunPassband, type ViewName, wallClockDependentDiffer } from "./state";
+import {
+  datasetNow, effectiveReducedMotion, shouldRefreshSunImages, Store, type SunPassband, type ViewName,
+  wallClockDependentDiffer,
+} from "./state";
 import type { Lesson, SunImage } from "./types";
-import { SERIES } from "./types";
+import { resolveSeriesKey, SERIES } from "./types";
 import { snapshotsAt } from "./replay";
 
 const store = new Store();
@@ -32,6 +36,23 @@ let lastViewScrollTop = 0;
 
 const root = document.getElementById("app");
 if (!root) throw new Error("application root missing");
+
+// --- Reduced motion -------------------------------------------------------------
+// One mechanism implements it: the `reduced-motion` class on <body>, which the
+// stylesheet uses to collapse every transition and animation (the same rule it
+// applies for the OS preference on its own). The chart draws on a canvas with
+// no transitions, so it has nothing to switch off.
+
+const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+/** Recompute the effective value from the OS preference and the saved setting,
+ *  and apply it. Called at boot, when the OS preference changes and when
+ *  settings are saved. */
+function syncReducedMotion(): void {
+  const reducedMotion = effectiveReducedMotion(reducedMotionQuery.matches, store.get().settings);
+  if (reducedMotion !== store.get().reducedMotion) store.set({ reducedMotion });
+  document.body.classList.toggle("reduced-motion", reducedMotion);
+}
 
 // --- Rendering ----------------------------------------------------------------
 
@@ -115,12 +136,13 @@ function renderHeader(): HTMLElement {
 
   const right = el("div", { class: "header-right" },
     modeBadge,
-    el("span", { class: "displayed-time" }, fmtUtc(new Date(state.selection.time).toISOString(), true)),
+    renderDisplayedTime(),
     mode === "live"
       ? button("Demonstration dataset", () => void enterDemo(), "ghost")
       : button("Return to live", () => void exitReplay(), "primary"),
     button("Saved snapshots", () => void openReplayPicker(), "ghost"),
     button("Refresh", () => void refreshAll(), "ghost"),
+    button("Settings", openSettings, "ghost"),
   );
 
   return el("header", { class: "app-header" },
@@ -129,6 +151,27 @@ function renderHeader(): HTMLElement {
     nav,
     right,
   );
+}
+
+/** The selected time in the header: UTC first, then the configured zone when
+ *  that is not UTC. */
+function renderDisplayedTime(): HTMLElement {
+  const state = store.get();
+  const iso = new Date(state.selection.time).toISOString();
+  const local = localLabel(iso, state.settings?.display_time_zone, true);
+  return el("span", { class: "displayed-time" }, fmtUtc(iso, true),
+    local ? el("span", { class: "local-time" }, ` · ${local}`) : null);
+}
+
+function openSettings(): void {
+  const settings = store.get().settings;
+  if (!settings) return;
+  openGeneralSettings(settings, (saved) => {
+    store.set({ settings: saved });
+    syncReducedMotion();
+    // Every time label and the motion class depend on what was just saved.
+    render();
+  });
 }
 
 function renderWorkspace(): HTMLElement {
@@ -202,7 +245,6 @@ function mountChart(): void {
   if (!chartCanvas?.isConnected || !state.dashboard || state.view !== "observatory") return;
   chart?.destroy();
   chart = new ChartStack(chartCanvas);
-  chart.setReducedMotion(state.reducedMotion);
   chart.setRange(state.range);
   chart.setSelection(state.selection);
   chart.setPanels(buildPanels(state.dashboard));
@@ -234,7 +276,7 @@ function renderSideOnly(): void {
   const timeline = root!.querySelector(".timeline");
   if (timeline) timeline.replaceWith(renderTimeline(state, timelineCallbacks));
   const displayed = root!.querySelector(".displayed-time");
-  if (displayed) displayed.textContent = fmtUtc(new Date(state.selection.time).toISOString(), true);
+  if (displayed) displayed.replaceWith(renderDisplayedTime());
 }
 
 function setSelection(time: number, pinned: boolean): void {
@@ -412,7 +454,11 @@ async function openReplayPicker(): Promise<void> {
     const times = [...new Set(snapshots.map((s) => s.retrieved_at))].sort((a, b) => Date.parse(b) - Date.parse(a));
     if (!times.length) { status.textContent = "No saved snapshots are available. The desktop application saves successfully retrieved products automatically."; return; }
     const select = el("select", { "aria-label": "Snapshot retrieval time" });
-    for (const time of times) select.append(el("option", { value: time }, fmtUtc(time, true)));
+    const zone = store.get().settings?.display_time_zone;
+    for (const time of times) {
+      const local = localLabel(time, zone, true);
+      select.append(el("option", { value: time }, local ? `${fmtUtc(time, true)} · ${local}` : fmtUtc(time, true)));
+    }
     const update = () => { status.textContent = `${snapshotsAt(snapshots, Date.parse(select.value)).length} products available at this time.`; };
     select.addEventListener("change", update);
     body.append(select);
@@ -496,7 +542,7 @@ function resetLesson(): void {
 async function exportSelection(): Promise<void> {
   const state = store.get();
   if (!state.dashboard) return;
-  const key = state.focusSeries ?? SERIES.speed;
+  const key = resolveSeriesKey(state.dashboard.series, state.focusSeries ?? SERIES.speed);
   try {
     const payload = await ipc.exportSeries(
       [key],
@@ -571,6 +617,7 @@ function loadSunImages(): void {
 const SEQUENCE_FRAMES = 12;
 const SEQUENCE_STEP_MINUTES = 120;
 const SEQUENCE_TICK_MS = 900;
+const SUN_IMAGE_REFRESH_MS = 10 * 60_000;
 
 // Keeps every preloaded frame's decoded Image alive for the sequence's
 // lifetime — an unreferenced off-screen Image is eligible for garbage
@@ -705,9 +752,8 @@ async function boot(): Promise<void> {
   if (requested === "aurora" || requested === "learn" || requested === "sources") {
     store.set({ view: requested });
   }
-  window.matchMedia("(prefers-reduced-motion: reduce)").addEventListener("change", (e) => {
-    store.set({ reducedMotion: e.matches || !!store.get().settings?.force_reduced_motion });
-    chart?.setReducedMotion(e.matches);
+  reducedMotionQuery.addEventListener("change", () => {
+    syncReducedMotion();
     render();
   });
 
@@ -732,7 +778,8 @@ async function boot(): Promise<void> {
       ipc.getSources(),
       ipc.getLessons(),
     ]);
-    store.set({ settings, sources, lessons, reducedMotion: settings.force_reduced_motion || store.get().reducedMotion });
+    store.set({ settings, sources, lessons });
+    syncReducedMotion();
     applyDashboard(dashboard);
   } catch (e) {
     store.set({ error: `Could not start: ${String(e)}` });
@@ -748,6 +795,13 @@ async function boot(): Promise<void> {
     if (store.get().dashboard?.mode !== "live") return;
     void ipc.getDashboard().then(applyDashboard).catch(() => {});
   }, 60_000);
+
+  // "Current" sun imagery goes stale in a window left open. Replay and demo
+  // have no current imagery, and a new set re-renders the Sources view, so a
+  // sequence the user is playing is left alone until the next tick.
+  window.setInterval(() => {
+    if (shouldRefreshSunImages(store.get())) loadSunImages();
+  }, SUN_IMAGE_REFRESH_MS);
 
   window.setInterval(tickSunSequences, SEQUENCE_TICK_MS);
 }

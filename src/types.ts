@@ -103,6 +103,28 @@ export interface ThreeDayForecast {
   kp: KpForecastCell[];
   rationale: string | null;
   source_url: string;
+  /** Present only on the geomagnetic product; absent in older snapshots. */
+  ap?: ApForecast | null;
+  /** Present only on the geomagnetic product; absent in older snapshots. */
+  activity_probabilities?: ActivityProbabilities | null;
+}
+
+/** One daily planetary Ap index. `date` is a `YYYY-MM-DD` UTC day. */
+export interface ApDay {
+  date: string;
+  ap: number;
+}
+
+export interface ApForecast {
+  observed: ApDay | null;
+  estimated: ApDay | null;
+  predicted: ApDay[];
+}
+
+/** NOAA's geomagnetic activity probabilities: `percent[i]` belongs to `days[i]`. */
+export interface ActivityProbabilities {
+  days: string[];
+  rows: { level: string; percent: number[] }[];
 }
 
 export interface ObservedMonth {
@@ -193,7 +215,6 @@ export interface AlertSettings {
 export interface Settings {
   schema_version: number;
   display_time_zone: string;
-  region_label: string | null;
   alert: AlertSettings;
   cache_limit_mb: number;
   snapshot_retention: number;
@@ -338,4 +359,23 @@ export const SERIES = {
   xrayLong: "noaa-swpc:goes_xrays_1day:xray_flux_long",
   xrayShort: "noaa-swpc:goes_xrays_1day:xray_flux_short",
   kp: "noaa-swpc:planetary_k_index_forecast:kp_estimated",
+  /** Where the chartable Kp series arrives when the forecast product is
+   *  unusable and the plain estimate product supplies Kp instead. */
+  kpFallback: "noaa-swpc:planetary_k_index:kp_estimated",
 } as const;
+
+/** The Kp series key actually present in a dashboard: the forecast product's
+ *  when it is there, otherwise the estimate product's. With neither present it
+ *  returns the primary key, so a lookup misses in the ordinary way. */
+export function kpSeriesKey(series: Record<string, unknown>): string {
+  if (SERIES.kp in series) return SERIES.kp;
+  if (SERIES.kpFallback in series) return SERIES.kpFallback;
+  return SERIES.kp;
+}
+
+/** A requested series key as this dashboard can answer it. A lesson step or a
+ *  focus chosen before the backend switched Kp products may name either Kp
+ *  key; both mean "the Kp series", whichever one is present. */
+export function resolveSeriesKey(series: Record<string, unknown>, key: string): string {
+  return key === SERIES.kp || key === SERIES.kpFallback ? kpSeriesKey(series) : key;
+}

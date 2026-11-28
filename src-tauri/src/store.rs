@@ -2,7 +2,13 @@
 //!
 //! Everything lives under the platform per-user application data directory,
 //! never the installation folder. Writes are idempotent transactions keyed by
-//! (product, retrieved_at); an older response never overwrites a newer one.
+//! (product, payload hash); an older response never overwrites a newer one.
+//!
+//! Each row carries two times. `retrieved_at` is when those exact bytes were
+//! first seen, which is what replay means by "published by then". `last_seen_at`
+//! is the most recent successful fetch that returned the same bytes, which is
+//! what freshness means: a feed that keeps answering with an unchanged payload
+//! is healthy, not stale.
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -10,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use swo_core::alert::AlertMemory;
 
-pub const SCHEMA_VERSION: u32 = 1;
+/// Version 2 added `snapshots.last_seen_at`.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Value of `PRAGMA auto_vacuum` meaning incremental mode.
 const AUTO_VACUUM_INCREMENTAL: i64 = 2;
@@ -21,6 +28,8 @@ pub enum StoreError {
     Db(#[from] rusqlite::Error),
     #[error("serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("could not create the cache folder: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 /// A stored raw payload exactly as retrieved, with its hash.
@@ -29,10 +38,18 @@ pub struct Snapshot {
     pub id: i64,
     pub product: String,
     pub source_url: String,
+    /// When these exact bytes were first retrieved.
     pub retrieved_at: DateTime<Utc>,
+    /// The most recent successful fetch that returned these same bytes. Equal
+    /// to `retrieved_at` until the provider repeats the payload.
+    pub last_seen_at: DateTime<Utc>,
     pub sha256: String,
     pub payload: String,
 }
+
+/// Columns read by [`row_to_snapshot`], in the order it expects them.
+const SNAPSHOT_COLUMNS: &str =
+    "id, product, source_url, retrieved_at, sha256, payload, last_seen_at";
 
 pub struct Store {
     conn: Connection,
@@ -41,7 +58,9 @@ pub struct Store {
 impl Store {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            // Reported rather than ignored: the open below would otherwise
+            // fail with a far less helpful "unable to open database file".
+            std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
         Self::init(conn)
@@ -91,6 +110,7 @@ impl Store {
                 retrieved_at TEXT NOT NULL,
                 sha256 TEXT NOT NULL,
                 payload TEXT NOT NULL,
+                last_seen_at TEXT,
                 UNIQUE (product, sha256)
             );
             CREATE INDEX IF NOT EXISTS snapshots_product_time
@@ -102,11 +122,39 @@ impl Store {
             );
             "#,
         )?;
-        conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
-            params![SCHEMA_VERSION.to_string()],
+        Self::migrate(&conn)?;
+        let store = Self { conn };
+        // Never lower the stamp of a database written by a newer build: this
+        // version only adds to the schema, so it can still read and write such
+        // a file, but relabelling it as older would mislead the newer build.
+        if store.schema_version()? < SCHEMA_VERSION {
+            store.conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
+                params![SCHEMA_VERSION.to_string()],
+            )?;
+        }
+        Ok(store)
+    }
+
+    /// Bring an older database up to the current schema. Idempotent.
+    fn migrate(conn: &Connection) -> Result<(), StoreError> {
+        let has_last_seen = conn
+            .prepare("SELECT 1 FROM pragma_table_info('snapshots') WHERE name = 'last_seen_at'")?
+            .exists([])?;
+        if !has_last_seen {
+            // `ALTER TABLE ... ADD COLUMN` cannot add a NOT NULL column without
+            // a constant default, so the column is nullable in the schema and
+            // every write path fills it.
+            conn.execute_batch(
+                "ALTER TABLE snapshots ADD COLUMN last_seen_at TEXT;
+                 UPDATE snapshots SET last_seen_at = retrieved_at WHERE last_seen_at IS NULL;",
+            )?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS snapshots_product_seen
+                 ON snapshots (product, last_seen_at DESC);",
         )?;
-        Ok(Self { conn })
+        Ok(())
     }
 
     pub fn schema_version(&self) -> Result<u32, StoreError> {
@@ -122,7 +170,8 @@ impl Store {
     }
 
     /// Store a retrieved payload. Idempotent: re-storing identical bytes for a
-    /// product keeps the original row and its earlier `retrieved_at`.
+    /// product keeps the original row and its earlier `retrieved_at`, and only
+    /// moves `last_seen_at` forward.
     pub fn put_snapshot(
         &self,
         product: &str,
@@ -152,38 +201,56 @@ impl Store {
         // is what lets the queries below use the `snapshots_product_time`
         // index instead of wrapping the column in `datetime()`. Keep this the
         // only write path and keep the format unchanged (`Z` would not sort
-        // against `+00:00`).
-        let inserted = self.conn.execute(
-            "INSERT OR IGNORE INTO snapshots (product, source_url, retrieved_at, sha256, payload)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![product, source_url, retrieved_at.to_rfc3339(), sha, payload],
+        // against `+00:00`). `last_seen_at` is written in the same format and
+        // relies on the same property.
+        let seen = retrieved_at.to_rfc3339();
+        // An upsert reports one changed row either way, so whether the bytes
+        // are new is asked first. The connection is used by one caller at a
+        // time, so nothing can slip in between the two statements.
+        let existed = self
+            .conn
+            .prepare("SELECT 1 FROM snapshots WHERE product = ?1 AND sha256 = ?2")?
+            .exists(params![product, sha])?;
+        // Seeing known bytes again moves `last_seen_at` forward and never back:
+        // a late-arriving older response must not make a row look less recent.
+        self.conn.execute(
+            "INSERT INTO snapshots (product, source_url, retrieved_at, sha256, payload, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?3)
+             ON CONFLICT (product, sha256) DO UPDATE
+             SET last_seen_at = MAX(COALESCE(last_seen_at, retrieved_at), excluded.last_seen_at)",
+            params![product, source_url, seen, sha, payload],
         )?;
         let snapshot = self
             .snapshot_by_hash(product, &sha)?
             .expect("row was just inserted or already present");
-        Ok((snapshot, inserted > 0))
+        Ok((snapshot, !existed))
     }
 
     fn snapshot_by_hash(&self, product: &str, sha: &str) -> Result<Option<Snapshot>, StoreError> {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, product, source_url, retrieved_at, sha256, payload
-                 FROM snapshots WHERE product = ?1 AND sha256 = ?2",
+                &format!(
+                    "SELECT {SNAPSHOT_COLUMNS} FROM snapshots WHERE product = ?1 AND sha256 = ?2"
+                ),
                 params![product, sha],
                 row_to_snapshot,
             )
             .optional()?)
     }
 
-    /// Newest snapshot for a product, used as last-known-good on failure.
+    /// The payload the provider most recently returned for a product, used as
+    /// last-known-good on failure. Ordered by `last_seen_at`, so a provider
+    /// that goes back to an earlier payload (A, then B, then A again) is
+    /// reported as currently saying A.
     pub fn latest_snapshot(&self, product: &str) -> Result<Option<Snapshot>, StoreError> {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, product, source_url, retrieved_at, sha256, payload
-                 FROM snapshots WHERE product = ?1
-                 ORDER BY retrieved_at DESC, id DESC LIMIT 1",
+                &format!(
+                    "SELECT {SNAPSHOT_COLUMNS} FROM snapshots WHERE product = ?1
+                     ORDER BY last_seen_at DESC, id DESC LIMIT 1"
+                ),
                 params![product],
                 row_to_snapshot,
             )
@@ -207,9 +274,9 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             let (id, ts) = row?;
-            if let Ok(t) = DateTime::parse_from_rfc3339(&ts) {
-                out.push((id, t.with_timezone(&Utc)));
-            }
+            // A row whose time cannot be read is an error, not a row to skip:
+            // silently dropping it would make replay offer an incomplete list.
+            out.push((id, parse_stored_time(1, &ts)?));
         }
         Ok(out)
     }
@@ -218,7 +285,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, product, source_url, retrieved_at, sha256, payload FROM snapshots WHERE id = ?1",
+                &format!("SELECT {SNAPSHOT_COLUMNS} FROM snapshots WHERE id = ?1"),
                 params![id],
                 row_to_snapshot,
             )
@@ -262,7 +329,7 @@ impl Store {
             "DELETE FROM snapshots WHERE id NOT IN (
                  SELECT id FROM (
                      SELECT id, ROW_NUMBER() OVER (
-                         PARTITION BY product ORDER BY retrieved_at DESC, id DESC
+                         PARTITION BY product ORDER BY last_seen_at DESC, id DESC
                      ) AS rn FROM snapshots
                  ) WHERE rn <= ?1
              )",
@@ -283,11 +350,11 @@ impl Store {
                      WHERE id NOT IN (
                          SELECT id FROM (
                              SELECT id, ROW_NUMBER() OVER (
-                                 PARTITION BY product ORDER BY retrieved_at DESC, id DESC
+                                 PARTITION BY product ORDER BY last_seen_at DESC, id DESC
                              ) AS rn FROM snapshots
                          ) WHERE rn = 1
                      )
-                     ORDER BY retrieved_at ASC, id ASC LIMIT 8
+                     ORDER BY last_seen_at ASC, id ASC LIMIT 8
                  )",
                 [],
             )?;
@@ -340,15 +407,38 @@ impl Store {
     }
 }
 
+/// Read a stored RFC 3339 time. An unreadable value is a conversion error for
+/// its column: substituting the current time would present old data as
+/// retrieved just now and let it win every "newest" comparison.
+fn parse_stored_time(column: usize, raw: &str) -> rusqlite::Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|t| t.with_timezone(&Utc))
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                column,
+                rusqlite::types::Type::Text,
+                Box::new(e),
+            )
+        })
+}
+
+/// Expects the columns of [`SNAPSHOT_COLUMNS`].
 fn row_to_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<Snapshot> {
-    let ts: String = row.get(3)?;
+    let retrieved: String = row.get(3)?;
+    let retrieved_at = parse_stored_time(3, &retrieved)?;
+    // Null only on a row written between `ALTER TABLE` and its backfill, which
+    // run in one batch; treated as "seen once" if it ever happens.
+    let seen: Option<String> = row.get(6)?;
+    let last_seen_at = match seen {
+        Some(raw) => parse_stored_time(6, &raw)?,
+        None => retrieved_at,
+    };
     Ok(Snapshot {
         id: row.get(0)?,
         product: row.get(1)?,
         source_url: row.get(2)?,
-        retrieved_at: DateTime::parse_from_rfc3339(&ts)
-            .map(|t| t.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now()),
+        retrieved_at,
+        last_seen_at,
         sha256: row.get(4)?,
         payload: row.get(5)?,
     })
@@ -384,7 +474,126 @@ mod tests {
             t(0),
             "the original retrieval time is preserved"
         );
+        assert_eq!(
+            b.last_seen_at,
+            t(5),
+            "the repeat fetch is recorded as the last time the bytes were seen"
+        );
         assert_eq!(s.snapshot_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_payload_the_provider_returns_to_becomes_the_latest_again() {
+        let s = Store::open_in_memory().unwrap();
+        s.put_snapshot("p", "https://x", t(0), "[A]").unwrap();
+        s.put_snapshot("p", "https://x", t(1), "[B]").unwrap();
+        let back = s.put_snapshot("p", "https://x", t(2), "[A]").unwrap();
+        assert_eq!(
+            back.retrieved_at,
+            t(0),
+            "first-seen time is kept for replay"
+        );
+        assert_eq!(back.last_seen_at, t(2));
+        assert_eq!(
+            s.latest_snapshot("p").unwrap().unwrap().payload,
+            "[A]",
+            "the provider currently says A, so A is the latest"
+        );
+        assert_eq!(s.snapshot_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_late_older_response_never_moves_last_seen_backwards() {
+        let s = Store::open_in_memory().unwrap();
+        s.put_snapshot("p", "https://x", t(10), "[1]").unwrap();
+        let late = s.put_snapshot("p", "https://x", t(3), "[1]").unwrap();
+        assert_eq!(late.last_seen_at, t(10));
+    }
+
+    #[test]
+    fn an_unreadable_stored_time_is_an_error_not_the_current_time() {
+        let s = Store::open_in_memory().unwrap();
+        let snap = s.put_snapshot("p", "https://x", t(0), "[1]").unwrap();
+        s.conn
+            .execute(
+                "UPDATE snapshots SET retrieved_at = 'not a time' WHERE id = ?1",
+                params![snap.id],
+            )
+            .unwrap();
+        assert!(s.snapshot_by_id(snap.id).is_err());
+        assert!(s.latest_snapshot("p").is_err());
+        assert!(
+            s.snapshot_index("p", 10).is_err(),
+            "replay must not offer a list with the bad row silently left out"
+        );
+    }
+
+    #[test]
+    fn a_version_1_database_is_migrated_and_keeps_its_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v1.sqlite3");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta VALUES ('schema_version', '1');
+                 CREATE TABLE snapshots (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     product TEXT NOT NULL,
+                     source_url TEXT NOT NULL,
+                     retrieved_at TEXT NOT NULL,
+                     sha256 TEXT NOT NULL,
+                     payload TEXT NOT NULL,
+                     UNIQUE (product, sha256)
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO snapshots (product, source_url, retrieved_at, sha256, payload)
+                 VALUES ('p', 'https://x', ?1, ?2, '[old]')",
+                params![t(0).to_rfc3339(), sha256_hex("[old]")],
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
+        let old = s.latest_snapshot("p").unwrap().unwrap();
+        assert_eq!(old.payload, "[old]");
+        assert_eq!(old.last_seen_at, t(0), "backfilled from retrieved_at");
+        // The migrated database accepts writes and reopens cleanly.
+        s.put_snapshot("p", "https://x", t(5), "[old]").unwrap();
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.latest_snapshot("p").unwrap().unwrap().last_seen_at, t(5));
+    }
+
+    #[test]
+    fn a_newer_schema_stamp_is_not_lowered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("newer.sqlite3");
+        {
+            let s = Store::open(&path).unwrap();
+            s.conn
+                .execute(
+                    "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
+                    [],
+                )
+                .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.schema_version().unwrap(), 99);
+    }
+
+    #[test]
+    fn a_cache_folder_that_cannot_be_created_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("file");
+        std::fs::write(&blocker, "x").unwrap();
+        // The parent of the database path is a regular file.
+        assert!(matches!(
+            Store::open(&blocker.join("cache").join("db.sqlite3")),
+            Err(StoreError::Io(_))
+        ));
     }
 
     #[test]

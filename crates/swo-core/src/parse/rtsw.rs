@@ -96,6 +96,8 @@ pub fn parse_wind(payload: &str) -> Result<Vec<RtswWind>, ParseError> {
         return Err(ParseError::Empty("rtsw_wind_1m"));
     }
     let mut streams: Vec<RtswWind> = Vec::new();
+    // Newest `time_tag` seen so far per stream, parallel to `streams`.
+    let mut newest: Vec<DateTime<Utc>> = Vec::new();
     for row in rows {
         let time = parse_swpc_time(&row.time_tag)?;
         let idx = match streams.iter().position(|s| s.spacecraft == row.source) {
@@ -108,12 +110,17 @@ pub fn parse_wind(payload: &str) -> Result<Vec<RtswWind>, ParseError> {
                     density_per_cm3: Vec::new(),
                     temperature_k: Vec::new(),
                 });
+                newest.push(time);
                 streams.len() - 1
             }
         };
-        // `active` can flip mid-payload when SWPC switches streams; the latest
-        // row wins so the UI reports the current assignment.
-        streams[idx].active = row.active;
+        // `active` can flip mid-payload when SWPC switches streams. The row
+        // with the newest measurement time decides, not the row that happens
+        // to come last: the payload is not guaranteed to be in time order.
+        if time >= newest[idx] {
+            newest[idx] = time;
+            streams[idx].active = row.active;
+        }
         let s = &row.source;
         streams[idx]
             .speed_km_s
@@ -140,6 +147,7 @@ pub fn parse_mag(payload: &str) -> Result<Vec<RtswMag>, ParseError> {
         return Err(ParseError::Empty("rtsw_mag_1m"));
     }
     let mut streams: Vec<RtswMag> = Vec::new();
+    let mut newest: Vec<DateTime<Utc>> = Vec::new();
     for row in rows {
         let time = parse_swpc_time(&row.time_tag)?;
         let idx = match streams.iter().position(|s| s.spacecraft == row.source) {
@@ -152,10 +160,14 @@ pub fn parse_mag(payload: &str) -> Result<Vec<RtswMag>, ParseError> {
                     bz_gsm_nt: Vec::new(),
                     bz_gse_nt: Vec::new(),
                 });
+                newest.push(time);
                 streams.len() - 1
             }
         };
-        streams[idx].active = row.active;
+        if time >= newest[idx] {
+            newest[idx] = time;
+            streams[idx].active = row.active;
+        }
         let s = &row.source;
         streams[idx]
             .bt_nt
@@ -170,14 +182,32 @@ pub fn parse_mag(payload: &str) -> Result<Vec<RtswMag>, ParseError> {
     Ok(streams)
 }
 
-/// The stream the provider marks active, if any. Returns `None` rather than
-/// falling back to an arbitrary spacecraft.
-pub fn active_wind(streams: &[RtswWind]) -> Option<&RtswWind> {
-    streams.iter().find(|s| s.active)
+fn newest_sample(samples: &[Observation]) -> Option<DateTime<Utc>> {
+    samples.iter().map(|o| o.time).max()
 }
 
+/// The stream the provider marks active, if any. Returns `None` rather than
+/// falling back to an arbitrary spacecraft.
+///
+/// During a handover two streams can each end on a row marked active. The one
+/// whose samples reach closest to the present is the current assignment; the
+/// other simply stopped reporting while it still held the flag.
+pub fn active_wind(streams: &[RtswWind]) -> Option<&RtswWind> {
+    // `rev` so that an exact tie keeps the stream listed first, as before.
+    streams
+        .iter()
+        .rev()
+        .filter(|s| s.active)
+        .max_by_key(|s| newest_sample(&s.speed_km_s))
+}
+
+/// Magnetometer counterpart of [`active_wind`], with the same tie-break.
 pub fn active_mag(streams: &[RtswMag]) -> Option<&RtswMag> {
-    streams.iter().find(|s| s.active)
+    streams
+        .iter()
+        .rev()
+        .filter(|s| s.active)
+        .max_by_key(|s| newest_sample(&s.bt_nt))
 }
 
 #[cfg(test)]
@@ -204,6 +234,90 @@ mod tests {
     fn only_one_stream_is_reported_active() {
         let streams = parse_wind(WIND).unwrap();
         assert_eq!(streams.iter().filter(|s| s.active).count(), 1);
+    }
+
+    fn wind_row(time: &str, source: &str, active: bool) -> String {
+        format!(
+            r#"{{"time_tag":"{time}","active":{active},"source":"{source}",
+            "proton_speed":400,"proton_density":5,"proton_temperature":1,"overall_quality":0}}"#
+        )
+    }
+
+    fn mag_row(time: &str, source: &str, active: bool) -> String {
+        format!(
+            r#"{{"time_tag":"{time}","active":{active},"source":"{source}",
+            "bt":5,"bz_gsm":-1,"bz_gse":-2,"overall_quality":0}}"#
+        )
+    }
+
+    fn payload(rows: &[String]) -> String {
+        format!("[{}]", rows.join(","))
+    }
+
+    #[test]
+    fn the_active_flag_comes_from_the_newest_row_not_the_last_row_in_the_payload() {
+        // Interleaved and newest-first: ACE handed over to SOLAR1 at 17:58.
+        // The last row in payload order for each spacecraft is its *oldest*.
+        let wind = payload(&[
+            wind_row("2026-09-06T17:59:00", "SOLAR1", true),
+            wind_row("2026-09-06T17:59:00", "ACE", false),
+            wind_row("2026-09-06T17:58:00", "ACE", false),
+            wind_row("2026-09-06T17:58:00", "SOLAR1", true),
+            wind_row("2026-09-06T17:57:00", "SOLAR1", false),
+            wind_row("2026-09-06T17:57:00", "ACE", true),
+        ]);
+        let streams = parse_wind(&wind).unwrap();
+        let flag = |name: &str| {
+            streams
+                .iter()
+                .find(|s| s.spacecraft == name)
+                .unwrap()
+                .active
+        };
+        assert!(flag("SOLAR1"), "SOLAR1's newest row is marked active");
+        assert!(!flag("ACE"), "ACE's newest row is no longer active");
+        assert_eq!(active_wind(&streams).unwrap().spacecraft, "SOLAR1");
+
+        let mag = payload(&[
+            mag_row("2026-09-06T17:59:00", "SOLAR1", true),
+            mag_row("2026-09-06T17:58:00", "ACE", false),
+            mag_row("2026-09-06T17:57:00", "SOLAR1", false),
+            mag_row("2026-09-06T17:57:00", "ACE", true),
+        ]);
+        let streams = parse_mag(&mag).unwrap();
+        assert_eq!(streams.iter().filter(|s| s.active).count(), 1);
+        assert_eq!(active_mag(&streams).unwrap().spacecraft, "SOLAR1");
+    }
+
+    #[test]
+    fn when_two_streams_are_marked_active_the_one_with_the_newest_sample_wins() {
+        // ACE stopped reporting at 17:50 while still flagged; SOLAR1 carries on.
+        // ACE is listed first, so "first active stream" would pick the dead one.
+        let wind = payload(&[
+            wind_row("2026-09-06T17:49:00", "ACE", true),
+            wind_row("2026-09-06T17:50:00", "ACE", true),
+            wind_row("2026-09-06T17:58:00", "SOLAR1", true),
+            wind_row("2026-09-06T17:59:00", "SOLAR1", true),
+        ]);
+        let streams = parse_wind(&wind).unwrap();
+        assert_eq!(streams.iter().filter(|s| s.active).count(), 2);
+        assert_eq!(active_wind(&streams).unwrap().spacecraft, "SOLAR1");
+
+        let mag = payload(&[
+            mag_row("2026-09-06T17:50:00", "ACE", true),
+            mag_row("2026-09-06T17:59:00", "SOLAR1", true),
+        ]);
+        let streams = parse_mag(&mag).unwrap();
+        assert_eq!(active_mag(&streams).unwrap().spacecraft, "SOLAR1");
+    }
+
+    #[test]
+    fn no_active_stream_is_none_not_an_arbitrary_spacecraft() {
+        let wind = payload(&[
+            wind_row("2026-09-06T17:58:00", "ACE", false),
+            wind_row("2026-09-06T17:59:00", "SOLAR1", false),
+        ]);
+        assert!(active_wind(&parse_wind(&wind).unwrap()).is_none());
     }
 
     #[test]

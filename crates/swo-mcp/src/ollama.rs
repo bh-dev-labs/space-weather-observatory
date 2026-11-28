@@ -6,7 +6,9 @@
 //! functions and writing rules the MCP interface exposes.
 //!
 //! The only network traffic is HTTP to the Ollama endpoint, which defaults to
-//! this machine. Nothing is sent anywhere else.
+//! this machine. Nothing is sent anywhere else: redirects are never followed,
+//! and a loopback endpoint is reached directly even when a proxy is configured
+//! in the environment (see [`Ollama::with_host`]).
 
 use crate::{SwoServer, prompts, reports};
 use serde_json::{Value, json};
@@ -57,26 +59,79 @@ async fn read_json_capped(resp: reqwest::Response, limit: usize) -> Result<Value
     serde_json::from_slice(&body).map_err(|e| format!("unexpected reply from Ollama: {e}"))
 }
 
+/// Whether an endpoint URL names this machine: `localhost`, 127.0.0.0/8 or `::1`.
+/// Anything that does not parse counts as not loopback.
+pub fn is_loopback_endpoint(endpoint: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    // An IPv6 host is written in brackets inside a URL.
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => host.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+    }
+}
+
 impl Ollama {
     /// `model`: explicit choice, else `SWO_MODEL`, else picked from what is installed.
     /// Endpoint: `OLLAMA_HOST`, else this machine.
     pub fn new(model: Option<String>) -> Result<Self, String> {
-        let mut host = std::env::var("OLLAMA_HOST").unwrap_or_else(|_| DEFAULT_HOST.into());
-        if !host.contains("://") {
-            host = format!("http://{host}");
-        }
-        let http = reqwest::Client::builder()
-            // Local models can take minutes on a laptop, especially on first load.
-            .timeout(Duration::from_secs(900))
-            .build()
-            .map_err(|e| e.to_string())?;
-        Ok(Self {
-            host: host.trim_end_matches('/').to_string(),
-            model: model
+        let host = std::env::var("OLLAMA_HOST").unwrap_or_else(|_| DEFAULT_HOST.into());
+        Self::with_host(
+            &host,
+            model
                 .or_else(|| std::env::var("SWO_MODEL").ok())
                 .filter(|m| !m.is_empty()),
-            http,
-        })
+        )
+    }
+
+    /// A driver for the Ollama endpoint at `host` (scheme optional).
+    ///
+    /// The dashboard goes to that endpoint and nowhere else, so the client is
+    /// built to stay there: it follows no redirects (a redirect could name any
+    /// host), and for a loopback endpoint it ignores `HTTP_PROXY`/`ALL_PROXY`,
+    /// which would otherwise route even 127.0.0.1 through the proxy. A remote
+    /// endpoint the user chose keeps the environment's proxy settings, since
+    /// that may be the only route to it.
+    pub fn with_host(host: &str, model: Option<String>) -> Result<Self, String> {
+        let host = if host.contains("://") {
+            host.to_string()
+        } else {
+            format!("http://{host}")
+        };
+        let host = host.trim_end_matches('/').to_string();
+        let mut builder = reqwest::Client::builder()
+            // Local models can take minutes on a laptop, especially on first load.
+            .timeout(Duration::from_secs(900))
+            .redirect(reqwest::redirect::Policy::none());
+        if is_loopback_endpoint(&host) {
+            builder = builder.no_proxy();
+        }
+        let http = builder.build().map_err(|e| e.to_string())?;
+        Ok(Self { host, model, http })
+    }
+
+    /// With redirects off, a 3xx arrives as the reply itself. Name it, rather
+    /// than report its (usually empty) body as malformed JSON.
+    fn refuse_redirect(&self, resp: &reqwest::Response) -> Result<(), String> {
+        if !resp.status().is_redirection() {
+            return Ok(());
+        }
+        let target = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("an unnamed location");
+        Err(format!(
+            "Ollama at {} answered with a redirect to {target} (HTTP {}), which is not followed. \
+             Set OLLAMA_HOST to the endpoint's final address.",
+            self.host,
+            resp.status().as_u16()
+        ))
     }
 
     pub fn host(&self) -> &str {
@@ -101,6 +156,7 @@ impl Ollama {
             .send()
             .await
             .map_err(|e| self.unreachable(e))?;
+        self.refuse_redirect(&tags)?;
         let tags: Value = read_json_capped(tags, MAX_REPLY_BYTES).await?;
         let names: Vec<&str> = tags["models"]
             .as_array()
@@ -157,6 +213,7 @@ impl Ollama {
             .send()
             .await
             .map_err(|e| self.unreachable(e))?;
+        self.refuse_redirect(&resp)?;
         let ok = resp.status().is_success();
         let value: Value = read_json_capped(resp, MAX_REPLY_BYTES).await?;
         Ok(if ok {
@@ -171,13 +228,21 @@ impl Ollama {
 }
 
 /// Drop any `<think>...</think>` block a reasoning model leaves in its answer.
+///
+/// Each closing tag is looked for *after* its opening tag, so a stray
+/// `</think>` earlier in the text does not hide a real block. A block that is
+/// never closed (a reply cut off mid-thought) is dropped to the end: unfinished
+/// reasoning is not part of the answer.
 pub fn strip_thinking(text: &str) -> String {
+    const OPEN: &str = "<think>";
+    const CLOSE: &str = "</think>";
     let mut out = text.to_string();
-    while let (Some(start), Some(end)) = (out.find("<think>"), out.find("</think>")) {
-        if end < start {
-            break;
+    while let Some(start) = out.find(OPEN) {
+        let body = start + OPEN.len();
+        match out[body..].find(CLOSE) {
+            Some(end) => out.replace_range(start..body + end + CLOSE.len(), ""),
+            None => out.truncate(start),
         }
-        out.replace_range(start..end + "</think>".len(), "");
     }
     out.trim().to_string()
 }

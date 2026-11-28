@@ -76,6 +76,38 @@ export function fmtInZone(iso: string | null | undefined, zone: string, withSeco
   }
 }
 
+/** The secondary local-time label shown beside a UTC time, or null when the
+ *  configured zone is UTC (or not yet known) and a second label would only
+ *  repeat the first. */
+export function localLabel(iso: string | null | undefined, zone: string | null | undefined, withSeconds = false): string | null {
+  if (!iso || !zone || zone === "UTC") return null;
+  if (Number.isNaN(new Date(iso).getTime())) return null;
+  return fmtInZone(iso, zone, withSeconds);
+}
+
+/** IANA zones this runtime can format, or null when it cannot enumerate them
+ *  (`Intl.supportedValuesOf` is missing from older webviews). */
+export function supportedTimeZones(): string[] | null {
+  try {
+    const list = (Intl as { supportedValuesOf?: (key: string) => string[] }).supportedValuesOf?.("timeZone");
+    return list && list.length ? list : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Choices for the display time zone: UTC first, then the runtime's zones.
+ *  The current setting and the system zone are always offered, so a runtime
+ *  that cannot enumerate zones still lets the user choose between UTC, what
+ *  they have and where they are, and saving never silently changes the zone. */
+export function timeZoneChoices(current: string, supported: readonly string[] | null, system?: string | null): string[] {
+  const rest = new Set<string>(supported ?? []);
+  if (system) rest.add(system);
+  if (current) rest.add(current);
+  rest.delete("UTC");
+  return ["UTC", ...[...rest].sort()];
+}
+
 /** Human age, e.g. `4 min ago`. Ages are always shown beside a reading. */
 export function fmtAge(iso: string | null | undefined, now: Date = new Date()): string {
   if (!iso) return "no data";

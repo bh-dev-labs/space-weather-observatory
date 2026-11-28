@@ -13,7 +13,7 @@ pub mod rtsw;
 pub mod scales;
 pub mod solar_cycle;
 
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -57,9 +57,63 @@ pub fn is_sentinel(v: f64) -> bool {
     !v.is_finite() || v <= -9998.0
 }
 
+/// Month number for the three-letter English abbreviation SWPC prints
+/// (`Sep`), case-insensitively.
+pub(crate) fn month_number(m: &str) -> Option<u32> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    MONTHS
+        .iter()
+        .position(|x| x.eq_ignore_ascii_case(m))
+        .map(|i| i as u32 + 1)
+}
+
+/// Resolve a printed month/day that carries no year (`Sep 06` in a forecast
+/// table, a watch's per-day line, an Ap line) against the product's issue
+/// date.
+///
+/// These products only ever name days within a few days of issuance, so the
+/// year is the issue year except across New Year: a product issued in
+/// December naming a January day means next January, and one issued in
+/// January naming a December day (yesterday's observed value) means the
+/// December just gone. Returns `None` for a day that does not exist rather
+/// than clamping it to one that does.
+pub(crate) fn date_near_issue(month: u32, day: u32, issued: NaiveDate) -> Option<NaiveDate> {
+    let year = match (issued.month(), month) {
+        (12, 1) => issued.year() + 1,
+        (1, 12) => issued.year() - 1,
+        _ => issued.year(),
+    };
+    NaiveDate::from_ymd_opt(year, month, day)
+}
+
 #[cfg(test)]
 mod time_tests {
     use super::*;
+
+    #[test]
+    fn a_yearless_day_takes_its_year_from_the_issue_date_across_new_year() {
+        let d = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        assert_eq!(date_near_issue(9, 6, d(2026, 9, 5)), Some(d(2026, 9, 6)));
+        assert_eq!(
+            date_near_issue(1, 1, d(2026, 12, 30)),
+            Some(d(2027, 1, 1)),
+            "a December product naming January means the coming January"
+        );
+        assert_eq!(
+            date_near_issue(12, 31, d(2027, 1, 1)),
+            Some(d(2026, 12, 31)),
+            "a January product naming December means the December just gone"
+        );
+        assert_eq!(
+            date_near_issue(2, 30, d(2026, 2, 27)),
+            None,
+            "a day that does not exist is not clamped to one that does"
+        );
+        assert_eq!(month_number("sep"), Some(9));
+        assert_eq!(month_number("Sept"), None);
+    }
 
     #[test]
     fn all_observed_swpc_timestamp_shapes_parse_as_utc() {

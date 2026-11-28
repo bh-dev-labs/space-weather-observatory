@@ -132,8 +132,7 @@ Windows `%APPDATA%\SpaceWeatherObservatory\`):
 
 | Key | Default | Notes |
 |---|---|---|
-| `display_time_zone` | `"UTC"` | IANA name; "tonight" wording needs a known zone. |
-| `region_label` | `null` | Free text used only to qualify wording. |
+| `display_time_zone` | `"UTC"` | IANA name, set from the Settings dialog; adds a local-time label beside UTC times. |
 | `alert.*` | see `docs/solar-wind-alert.md` | Threshold 500 km/s, persistence 10 min, hysteresis 25 km/s, clearance 5 min. |
 | `cache_limit_mb` | 256 | Enforced on start and after each refresh; last-known-good per product always survives. |
 | `snapshot_retention` | 48 | Snapshots kept per product for replay. |

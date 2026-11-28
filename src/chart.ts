@@ -189,10 +189,6 @@ export class ChartStack {
     this.attachEvents();
   }
 
-  /** The chart has no transitions or ambient motion, so there is nothing to
-   *  suppress; the hook stays so callers need not special-case the chart. */
-  setReducedMotion(_value: boolean): void {}
-
   setPanels(panels: Panel[]): void {
     this.panels = panels;
     // Parse every sample time once, up front, so the first draw and every

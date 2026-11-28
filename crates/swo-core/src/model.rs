@@ -146,16 +146,6 @@ impl Series {
     pub fn last_accepted(&self) -> Option<&Observation> {
         self.samples.iter().rev().find(|o| o.accepted().is_some())
     }
-
-    /// Latest provider timestamp present, accepted or not.
-    pub fn last_time(&self) -> Option<DateTime<Utc>> {
-        self.samples.last().map(|o| o.time)
-    }
-
-    /// Age of the newest accepted sample relative to `now`, in seconds.
-    pub fn age_seconds(&self, now: DateTime<Utc>) -> Option<i64> {
-        self.last_accepted().map(|o| (now - o.time).num_seconds())
-    }
 }
 
 /// Status of a forecast product at a given evaluation time.

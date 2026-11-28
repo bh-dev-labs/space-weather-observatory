@@ -31,16 +31,12 @@
         "script-src": "'self'",
         "style-src": "'self' 'unsafe-inline'",
         "connect-src": "'self' ipc: http://ipc.localhost",
-        "img-src": "'self' asset: http://asset.localhost data:",
+        "img-src": "'self' data:",
         "font-src": "'self'",
         "object-src": "'none'",
         "frame-src": "'none'",
         "base-uri": "'self'",
         "form-action": "'none'"
-      },
-      "assetProtocol": {
-        "enable": true,
-        "scope": []
       }
     }
   },

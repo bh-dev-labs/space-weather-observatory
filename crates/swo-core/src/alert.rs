@@ -239,16 +239,32 @@ pub enum AlertState {
     },
 }
 
+/// Most completed episodes kept in [`AlertMemory::history`]. The memory is
+/// persisted and sent to the UI on every evaluation, so it must not grow with
+/// the age of the installation; the oldest episodes are dropped first.
+pub const MAX_HISTORY_EPISODES: usize = 200;
+
 /// Persistent detector memory, reconciled against fresh data on restart.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AlertMemory {
     /// The episode currently open (active) if any.
     pub open_episode: Option<Episode>,
-    /// Completed episodes, newest last.
+    /// Completed episodes, newest last, at most [`MAX_HISTORY_EPISODES`].
     pub history: Vec<Episode>,
     /// Settings version the memory was last evaluated under. A change resets
     /// the pending window without rewriting history.
     pub settings_version: u32,
+}
+
+impl AlertMemory {
+    /// Append a completed episode, keeping only the most recent
+    /// [`MAX_HISTORY_EPISODES`]. Every append goes through here, so a memory
+    /// persisted before the cap existed is also trimmed on its next append.
+    fn push_history(&mut self, episode: Episode) {
+        self.history.push(episode);
+        let excess = self.history.len().saturating_sub(MAX_HISTORY_EPISODES);
+        self.history.drain(..excess);
+    }
 }
 
 /// Result of one evaluation pass.
@@ -289,7 +305,7 @@ pub fn evaluate(
         // Disabling stops evaluation but preserves history; it does not assert
         // that any past condition ended.
         if let Some(open) = memory.open_episode.take() {
-            memory.history.push(open);
+            memory.push_history(open);
         }
         return Evaluation {
             state: AlertState::Disabled,
@@ -304,7 +320,7 @@ pub fn evaluate(
     let settings_changed =
         memory.settings_version != 0 && memory.settings_version != settings.settings_version;
     if settings_changed && let Some(open) = memory.open_episode.take() {
-        memory.history.push(open);
+        memory.push_history(open);
     }
     memory.settings_version = settings.settings_version;
 
@@ -342,7 +358,7 @@ pub fn evaluate(
             cleared.last_observation_time = last.time;
             cleared.last_speed_km_s = last_speed;
             memory.open_episode = None;
-            memory.history.push(cleared.clone());
+            memory.push_history(cleared.clone());
             return Evaluation {
                 state: AlertState::Cleared { episode: cleared },
                 memory,
@@ -509,21 +525,6 @@ pub fn acknowledge(memory: &mut AlertMemory, episode_id: &str) {
     for e in memory.history.iter_mut() {
         if e.id == episode_id {
             e.acknowledged = true;
-        }
-    }
-}
-
-/// Apply a provider correction to historical samples of an open episode
-/// without producing a new intrusive banner (spec §13B).
-pub fn apply_correction(memory: &mut AlertMemory, episode_id: &str, corrected_peak: f64) {
-    if let Some(open) = memory.open_episode.as_mut()
-        && open.id == episode_id
-    {
-        open.peak_speed_km_s = corrected_peak;
-    }
-    for e in memory.history.iter_mut() {
-        if e.id == episode_id {
-            e.peak_speed_km_s = corrected_peak;
         }
     }
 }

@@ -23,7 +23,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
-tauri = { version = "2.12.7", features = ["protocol-asset"] }
+tauri = { version = "2.12.7", features = [] }
 tauri-plugin-dialog = "2.8.4"
 tauri-plugin-opener = "2.7.3"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "gzip", "json", "http2", "charset"] }

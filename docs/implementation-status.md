@@ -84,3 +84,46 @@ limit enforcement, and render coalescing in the chart stack. A GitHub Pages work
 publishes the browser preview on push to `main` (enable Pages → "GitHub Actions" once).
 Two Claude Code subagents live in `.claude/agents/`: `critic` (adversarial read-only review)
 and `tester` (writes and runs tests only).
+
+## Review pass — 2026-11-28
+
+Dependencies refreshed (rusqlite 0.43, rmcp 3.12, Tauri 2.12.7, Vite 8.4; Tauri 2.13 is held
+back until `tauri-plugin-dialog` resolves with it on Linux). All 13 SWPC endpoints and both
+Helioviewer sources were re-verified live (`docs/sources.md`). A whole-codebase review
+followed; what it raised and what was done:
+
+- **Freshness means "last seen", not "first seen".** Cache schema 2 adds
+  `snapshots.last_seen_at` (migrated in place). A feed that keeps answering with unchanged
+  bytes stays fresh, and a provider that returns to an earlier payload is reported as
+  currently saying it. `swo-mcp` reads schema 1 and 2 and measures ages the same way.
+- **Refresh failures are recorded.** A transport error, a non-2xx status, or a 2xx body the
+  product's own parser rejects sets the product to `error` with a dated message, backs off,
+  and never replaces last-known-good.
+- **Bulletins.** Watches expire at the end of their last forecast day; "supersedes prior
+  watches" spans every `WATA*` level; `CANCEL WATCH`, `CONTINUED ALERT` and related
+  headings are recognised.
+- **Assembly.** Every polled product has a status row (13, was 11). Kp taken from the
+  fallback product carries that product's provenance and key
+  (`noaa-swpc:planetary_k_index:kp_estimated`). Two GOES satellites in one band are joined
+  into one series. Present-tense statements are made only from current data.
+- **Store and commands.** An unreadable stored timestamp is an error rather than "now";
+  replay refuses a selection it cannot load in full; export applies each bound it reports.
+- **UI.** General settings dialog (time zone, cache limit, retention, reduced motion),
+  local-time labels on the timeline, a geomagnetic-forecast panel (Ap and activity
+  probabilities are now parsed), sun imagery refreshed every 10 minutes while live, aurora
+  and status ages measured against the right clock.
+- **Hardening and cleanup.** The Ollama client follows no redirects and bypasses proxies
+  for a loopback endpoint; the unused Tauri asset protocol is off; RTSW "active" is read
+  from the newest row; out-of-range aurora values are rejected; alert history is capped at
+  200 episodes; dead code removed; `THIRD-PARTY.md` regenerated; `region_label` (never
+  read) removed from settings.
+
+Validation: 304 Rust tests (156 core + 5 perf, 38 swo-mcp, 105 desktop), 37 frontend tests,
+strict Clippy, `cargo fmt --check`, type check and production build pass. The new dialog and
+panels were checked in a headless-Chrome render of the browser preview (page and side-panel
+content), not by interacting with the native window.
+
+Not done: the solar-cycle `ssn` and predicted fields still have no `-1` sentinel handling,
+because that needs `Option<f64>` in a serialized shape three consumers read, and no captured
+payload contains a negative value there. The alert evaluator still does not compare source
+identity across a spacecraft change; `docs/solar-wind-alert.md` now says so.
