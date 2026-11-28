@@ -1,7 +1,7 @@
 //! GOES X-ray flux (1–8 Å / 0.5–4 Å) and the instrument-source registry.
 //!
 //! Source: <https://services.swpc.noaa.gov/json/goes/primary/xrays-1-day.json>,
-//! reached from <https://www.swpc.noaa.gov/products/goes-x-ray-flux>.
+//! reached from <https://www.spaceweather.gov/products/goes-x-ray-flux>.
 //! `instrument-sources.json` records which satellite is primary/secondary for
 //! each instrument, and that assignment changes over time.
 

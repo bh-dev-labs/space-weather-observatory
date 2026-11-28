@@ -31,8 +31,8 @@
     ],
     "explanation": "Speed alone is not an impact score, and a southward Bz alone is not a storm. Geomagnetic activity depends on speed and orientation *and* on how long that orientation persists. In this real interval the wind was slow, Bz wandered south only briefly, and no storm followed. That is the ordinary case, and recognising it is what makes the unusual case legible.",
     "sources": [
-      "https://www.swpc.noaa.gov/products/real-time-solar-wind",
-      "https://www.swpc.noaa.gov/products/planetary-k-index",
+      "https://www.spaceweather.gov/products/solar-wind",
+      "https://www.spaceweather.gov/products/planetary-k-index",
       "https://www.spaceweather.gov/phenomena/geomagnetic-storms"
     ],
     "dataset": "frozen-2026-09-06",
@@ -70,8 +70,8 @@
     ],
     "explanation": "Three different quantities, three different clocks. The X-ray flux is light from the flare, arriving in about eight minutes. The upstream solar wind is measured by a spacecraft roughly a million miles ahead of Earth, so it reports material that will reach Earth some tens of minutes later. The geomagnetic response is measured at the ground, later still. Aligning them in time is useful; concluding that one caused another because they are near each other on a chart is not. In this real interval a C-class flare occurred and no geomagnetic storm followed — an X-ray spike is not evidence of an Earth-directed CME.",
     "sources": [
-      "https://www.swpc.noaa.gov/products/goes-x-ray-flux",
-      "https://www.swpc.noaa.gov/products/real-time-solar-wind",
+      "https://www.spaceweather.gov/products/goes-x-ray-flux",
+      "https://www.spaceweather.gov/products/solar-wind",
       "https://www.spaceweather.gov/products/alerts-watches-and-warnings"
     ],
     "dataset": "frozen-2026-09-06",
@@ -110,7 +110,7 @@
     "explanation": "A forecast is a statement about the future made at a stated time, and it carries its own validity. An observation is a measurement of something that already happened. The aurora map is a model forecast; Kp is an index derived from observations; neither is a personal viewing probability. Whether you would actually see aurora also depends on darkness, cloud and how far you are from the model's oval — inputs this application does not have and therefore does not pretend to.",
     "sources": [
       "https://www.spaceweather.gov/products/aurora-30-minute-forecast",
-      "https://www.swpc.noaa.gov/products/planetary-k-index"
+      "https://www.spaceweather.gov/products/planetary-k-index"
     ],
     "dataset": "frozen-2026-09-06",
     "attribution": "Frozen demonstration dataset: NOAA Space Weather Prediction Center products captured 2026-09-06T18:04Z. U.S. Government work, not subject to domestic copyright."

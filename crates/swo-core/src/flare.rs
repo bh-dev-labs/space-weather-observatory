@@ -2,7 +2,7 @@
 //!
 //! The letter class is defined on the **0.1–0.8 nm (long) passband** only, in
 //! W/m^2 (see NOAA SWPC GOES X-ray flux product documentation,
-//! <https://www.swpc.noaa.gov/products/goes-x-ray-flux>). Applying it to the
+//! <https://www.spaceweather.gov/products/goes-x-ray-flux>). Applying it to the
 //! 0.05–0.4 nm short channel is a category error, so this module refuses to.
 //!
 //! A class computed here describes the **instantaneous flux** at one sample. It

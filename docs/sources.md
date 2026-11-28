@@ -9,6 +9,16 @@ endpoint → payload inspected): `observed_solar_cycle_indices.json` and
 other rows below remain from the 2026-09-06 capture; re-run `scripts/capture-fixtures.sh`
 to refresh everything at once.
 
+**Re-verified 2026-11-28 (UTC):** all 13 SWPC endpoints below returned HTTP 200 and each
+live payload was run through the corresponding `swo-core` parser without error (3 RTSW
+spacecraft streams — `SOLAR1` active, `ACE`, `IMAP`; GOES-18 primary / GOES-19 secondary for
+X-rays since 2026-10-02; OVATION lead time 49 min). Both Helioviewer source ids (11, 13)
+returned metadata and a 768 × 768 PNG. The two "Not used" paths still return 404. The
+`www.swpc.noaa.gov/products/...` pages now redirect to `www.spaceweather.gov/products/...`
+(`real-time-solar-wind` → `solar-wind`); the table and the in-app links use the canonical
+pages. Fixtures were **not** re-captured — the frozen demo dataset and the lesson tests
+quote values from the 2026-09-06 capture.
+
 Every product below was resolved by opening the official product page and following its
 own links to the machine-readable service at `https://services.swpc.noaa.gov/`, then
 fetching the endpoint and inspecting the actual payload. Nothing was guessed from a
@@ -21,11 +31,11 @@ Re-run `scripts/capture-fixtures.sh` and update this date whenever a contract is
 
 | Product | Product page | Endpoint (verified) | Cadence | Units / frame | Notes |
 |---|---|---|---|---|---|
-| Solar wind — plasma | https://www.swpc.noaa.gov/products/real-time-solar-wind | `https://services.swpc.noaa.gov/json/rtsw/rtsw_wind_1m.json` | 1 min, ~24 h window | speed km/s, density cm⁻³, temperature K | Rows from **several spacecraft** are interleaved (`SOLAR1`, `ACE`, `IMAP` observed). `active: true` marks the stream SWPC is currently using. The app carries the spacecraft as provenance and never bakes it into a product name. `overall_quality` ≠ 0 → *suspect*. Nulls / `-9999` → *missing*. |
+| Solar wind — plasma | https://www.spaceweather.gov/products/solar-wind | `https://services.swpc.noaa.gov/json/rtsw/rtsw_wind_1m.json` | 1 min, ~24 h window | speed km/s, density cm⁻³, temperature K | Rows from **several spacecraft** are interleaved (`SOLAR1`, `ACE`, `IMAP` observed). `active: true` marks the stream SWPC is currently using. The app carries the spacecraft as provenance and never bakes it into a product name. `overall_quality` ≠ 0 → *suspect*. Nulls / `-9999` → *missing*. |
 | Solar wind — magnetic field | same page | `https://services.swpc.noaa.gov/json/rtsw/rtsw_mag_1m.json` | 1 min, ~24 h window | nT; `bz_gsm` and `bz_gse` both supplied | GSM is the frame used for coupling; GSE retained separately. Frames differ and are never conflated. |
-| GOES X-ray flux | https://www.swpc.noaa.gov/products/goes-x-ray-flux | `https://services.swpc.noaa.gov/json/goes/primary/xrays-1-day.json` | 1 min, 1 day | W/m²; `energy` = `0.1-0.8nm` or `0.05-0.4nm`; `satellite` integer | Class (A/B/C/M/X) is defined on 0.1–0.8 nm only. `electron_contaminaton` (sic, provider spelling) `true` → suspect. Zero/negative flux → excluded from the log axis and counted. |
+| GOES X-ray flux | https://www.spaceweather.gov/products/goes-x-ray-flux | `https://services.swpc.noaa.gov/json/goes/primary/xrays-1-day.json` | 1 min, 1 day | W/m²; `energy` = `0.1-0.8nm` or `0.05-0.4nm`; `satellite` integer | Class (A/B/C/M/X) is defined on 0.1–0.8 nm only. `electron_contaminaton` (sic, provider spelling) `true` → suspect. Zero/negative flux → excluded from the log axis and counted. |
 | GOES instrument assignment | same page | `https://services.swpc.noaa.gov/json/goes/instrument-sources.json` | on change | — | Which satellite is primary/secondary per instrument, with effective time. |
-| Planetary Kp (estimate) | https://www.swpc.noaa.gov/products/planetary-k-index | `https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json` | 3-hour intervals | Kp 0–9, `a_running`, `station_count` | NOAA estimate; interval start stamped. |
+| Planetary Kp (estimate) | https://www.spaceweather.gov/products/planetary-k-index | `https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json` | 3-hour intervals | Kp 0–9, `a_running`, `station_count` | NOAA estimate; interval start stamped. |
 | Planetary Kp with forecast | same page | `https://services.swpc.noaa.gov/products/noaa-planetary-k-index-forecast.json` | 3-hour intervals | `observed` ∈ {`observed`, `estimated`, `predicted`}; `noaa_scale` e.g. `G1` | The three states are preserved separately. Forecast intervals never enter the observed series. |
 | NOAA scales | https://www.spaceweather.gov/noaa-scales-explanation (SWPC page redirects here) | `https://services.swpc.noaa.gov/products/noaa-scales.json` | on change | Keys `-1`,`0`..`3` = day offset; `G/R/S.Scale` 0–5 or null; R `MinorProb`/`MajorProb`, S `Prob` in % | Null scale ≠ level 0. Probabilities kept with their provider labels. |
 | Alerts, watches, warnings | https://www.spaceweather.gov/products/alerts-watches-and-warnings | `https://services.swpc.noaa.gov/products/alerts.json` | event-driven | fixed-format text body | Parsed fields: `Space Weather Message Code`, `Serial Number`, `Issue Time`, `Valid From`, `Now Valid Until`, `Cancel Serial Number`, `Extension to Serial Number`, `NOAA Scale:`, `THIS SUPERSEDES…`. Validity, cancellation, extension and supersession honoured. ALERT/SUMMARY bodies have no validity window → recorded as *issued*, never "in effect". |

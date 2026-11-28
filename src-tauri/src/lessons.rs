@@ -58,8 +58,8 @@ In this real interval the wind was slow, Bz wandered south only briefly, and no 
 That is the ordinary case, and recognising it is what makes the unusual case legible."
                 .into(),
             sources: vec![
-                "https://www.swpc.noaa.gov/products/real-time-solar-wind".into(),
-                "https://www.swpc.noaa.gov/products/planetary-k-index".into(),
+                "https://www.spaceweather.gov/products/solar-wind".into(),
+                "https://www.spaceweather.gov/products/planetary-k-index".into(),
                 "https://www.spaceweather.gov/phenomena/geomagnetic-storms".into(),
             ],
             dataset: "frozen-2026-09-06".into(),
@@ -103,8 +103,8 @@ another because they are near each other on a chart is not. In this real interva
 no geomagnetic storm followed — an X-ray spike is not evidence of an Earth-directed CME."
                 .into(),
             sources: vec![
-                "https://www.swpc.noaa.gov/products/goes-x-ray-flux".into(),
-                "https://www.swpc.noaa.gov/products/real-time-solar-wind".into(),
+                "https://www.spaceweather.gov/products/goes-x-ray-flux".into(),
+                "https://www.spaceweather.gov/products/solar-wind".into(),
                 "https://www.spaceweather.gov/products/alerts-watches-and-warnings".into(),
             ],
             dataset: "frozen-2026-09-06".into(),
@@ -148,7 +148,7 @@ this application does not have and therefore does not pretend to."
                 .into(),
             sources: vec![
                 "https://www.spaceweather.gov/products/aurora-30-minute-forecast".into(),
-                "https://www.swpc.noaa.gov/products/planetary-k-index".into(),
+                "https://www.spaceweather.gov/products/planetary-k-index".into(),
             ],
             dataset: "frozen-2026-09-06".into(),
             attribution: demo::ATTRIBUTION.into(),

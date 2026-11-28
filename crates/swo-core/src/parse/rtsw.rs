@@ -2,7 +2,7 @@
 //!
 //! Source: <https://services.swpc.noaa.gov/json/rtsw/rtsw_wind_1m.json> and
 //! `rtsw_mag_1m.json`, reached from
-//! <https://www.swpc.noaa.gov/products/real-time-solar-wind>.
+//! <https://www.spaceweather.gov/products/solar-wind>.
 //!
 //! The payload interleaves rows from **several spacecraft** (observed:
 //! `SOLAR1`, `ACE`, `IMAP`) and marks the stream currently feeding SWPC's

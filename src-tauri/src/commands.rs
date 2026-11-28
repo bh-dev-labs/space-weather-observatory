@@ -765,13 +765,13 @@ fn product_page(p: Product) -> Option<String> {
     Some(
         match p {
             Product::SolarWindPlasma | Product::SolarWindMag => {
-                "https://www.swpc.noaa.gov/products/real-time-solar-wind"
+                "https://www.spaceweather.gov/products/solar-wind"
             }
             Product::GoesXray | Product::GoesInstrumentSources => {
-                "https://www.swpc.noaa.gov/products/goes-x-ray-flux"
+                "https://www.spaceweather.gov/products/goes-x-ray-flux"
             }
             Product::PlanetaryKp | Product::PlanetaryKpForecast => {
-                "https://www.swpc.noaa.gov/products/planetary-k-index"
+                "https://www.spaceweather.gov/products/planetary-k-index"
             }
             Product::NoaaScales => "https://www.spaceweather.gov/noaa-scales-explanation",
             Product::Alerts => "https://www.spaceweather.gov/products/alerts-watches-and-warnings",

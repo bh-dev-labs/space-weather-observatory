@@ -1,7 +1,7 @@
 //! NOAA G / R / S scale status and short-range probabilities.
 //!
 //! Source: <https://services.swpc.noaa.gov/products/noaa-scales.json>, described
-//! at <https://www.swpc.noaa.gov/noaa-scales-explanation>.
+//! at <https://www.spaceweather.gov/noaa-scales-explanation>.
 //!
 //! The payload is keyed by day offset: `"0"` is current observed status,
 //! `"1"`..`"3"` are forecast days. The three domains are always kept apart; the

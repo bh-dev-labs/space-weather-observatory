@@ -180,9 +180,9 @@ function renderFooter(): HTMLElement {
   footer.append(el("span", {}, `Space Weather Observatory ${version}`));
   for (const [label, url] of [
     ["NOAA SWPC", "https://www.swpc.noaa.gov/"],
-    ["Real-time solar wind", "https://www.swpc.noaa.gov/products/real-time-solar-wind"],
-    ["GOES X-ray flux", "https://www.swpc.noaa.gov/products/goes-x-ray-flux"],
-    ["Planetary K-index", "https://www.swpc.noaa.gov/products/planetary-k-index"],
+    ["Real-time solar wind", "https://www.spaceweather.gov/products/solar-wind"],
+    ["GOES X-ray flux", "https://www.spaceweather.gov/products/goes-x-ray-flux"],
+    ["Planetary K-index", "https://www.spaceweather.gov/products/planetary-k-index"],
     ["Aurora forecast", "https://www.spaceweather.gov/products/aurora-30-minute-forecast"],
     ["NOAA scales", "https://www.spaceweather.gov/noaa-scales-explanation"],
   ] as [string, string][]) {

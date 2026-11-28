@@ -17,12 +17,12 @@ swo-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
-rmcp = { version = "3.8.0", features = ["server", "macros", "transport-io"] }
+rmcp = { version = "3.12.0", features = ["server", "macros", "transport-io"] }
 schemars = { version = "1.2.3", features = ["chrono04"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "io-std", "time", "signal"] }
-rusqlite = { version = "0.41.1", features = ["bundled", "chrono"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "chrono"] }
 dirs = "7.0.0"
-sha2 = "0.11.1"
+sha2 = "0.11.2"
 # Plain HTTP to the local Ollama endpoint only, so no TLS stack.
 reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
 

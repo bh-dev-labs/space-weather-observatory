@@ -1,6 +1,6 @@
 //! Planetary K-index products.
 //!
-//! Sources, reached from <https://www.swpc.noaa.gov/products/planetary-k-index>:
+//! Sources, reached from <https://www.spaceweather.gov/products/planetary-k-index>:
 //! - `products/noaa-planetary-k-index.json` — provider-estimated Kp with the
 //!   running a-index and contributing station count.
 //! - `products/noaa-planetary-k-index-forecast.json` — a single series whose
