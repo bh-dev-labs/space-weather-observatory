@@ -69,11 +69,10 @@ pub struct AppState {
 }
 
 pub struct ReplaySession {
-    pub mode: Mode,
-    pub payloads: Payloads,
+    dashboard: SharedDashboard,
+    payloads: Payloads,
     /// Alert memory for the replay only; discarded when replay ends.
     pub memory: AlertMemory,
-    pub label: String,
 }
 
 impl AppState {
@@ -113,35 +112,27 @@ impl AppState {
     pub async fn dashboard(&self) -> SharedDashboard {
         let now = Utc::now();
         if let Some(session) = self.replay.read().await.as_ref() {
-            return Self::replay_dashboard(session, now);
+            return session.dashboard.clone();
         }
         self.live_dashboard(now).await
     }
 
-    /// Assemble a replay or demo session. Not cached: sessions are short-lived
-    /// and a session's payloads never change while it is open.
-    pub fn replay_dashboard(
-        session: &ReplaySession,
-        now: chrono::DateTime<Utc>,
-    ) -> SharedDashboard {
-        // Replay and demo are evaluated at the dataset's own time. Using the
-        // wall clock would make every stored product read as hours stale and
-        // would date a frozen snapshot against today. The dataset's time is the
-        // last moment the provider was known to be saying any of this, which
-        // `enter_replay` has already capped at the replayed instant.
-        let dataset_now = session
-            .payloads
+    /// Assemble the frozen dataset once. Alerts and subsequent dashboard reads
+    /// share it for the lifetime of this replay or demo session.
+    async fn start_replay(&self, mode: Mode, payloads: Payloads, label: String) -> SharedDashboard {
+        let dataset_now = payloads
             .values()
             .map(|s| s.last_seen_at)
             .max()
-            .unwrap_or(now);
-        snapshot::assemble(
-            session.mode,
-            &session.payloads,
-            dataset_now,
-            session.label.clone(),
-        )
-        .into()
+            .unwrap_or_else(Utc::now);
+        let dashboard: SharedDashboard =
+            snapshot::assemble(mode, &payloads, dataset_now, label).into();
+        *self.replay.write().await = Some(ReplaySession {
+            dashboard: dashboard.clone(),
+            payloads,
+            memory: AlertMemory::default(),
+        });
+        dashboard
     }
 
     /// The live dashboard, from the cache when the live payloads and clock

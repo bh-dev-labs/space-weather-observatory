@@ -19,7 +19,7 @@ import {
 } from "./state";
 import type { Lesson, SunImage } from "./types";
 import { resolveSeriesKey, SERIES } from "./types";
-import { snapshotsAt } from "./replay";
+import { replayIndex, replayTimeLabel } from "./replay";
 
 const store = new Store();
 let chart: ChartStack | null = null;
@@ -448,24 +448,36 @@ async function openReplayPicker(): Promise<void> {
   document.body.append(dialog);
   dialog.showModal();
   try {
-    const groups = await Promise.all(store.get().sources.map((s) => ipc.listSnapshots(s.product, 500)));
+    const groups = await Promise.all(store.get().sources.map((s) => ipc.listSnapshots(s.product, 10_000)));
     if (!dialog.isConnected) return;
-    const snapshots = groups.flat();
-    const times = [...new Set(snapshots.map((s) => s.retrieved_at))].sort((a, b) => Date.parse(b) - Date.parse(a));
+    const { times, snapshotsAt } = replayIndex(groups.flat());
     if (!times.length) { status.textContent = "No saved snapshots are available. The desktop application saves successfully retrieved products automatically."; return; }
     const select = el("select", { "aria-label": "Snapshot retrieval time" });
     const zone = store.get().settings?.display_time_zone;
-    for (const time of times) {
-      const local = localLabel(time, zone, true);
-      select.append(el("option", { value: time }, local ? `${fmtUtc(time, true)} · ${local}` : fmtUtc(time, true)));
+    const pageSize = 200;
+    let offset = 0;
+    const update = () => { status.textContent = `${snapshotsAt(select.value).length} products available at this time.`; };
+    const newer = button("Newer times", () => showPage(offset - pageSize));
+    const older = button("Older times", () => showPage(offset + pageSize));
+    function showPage(start: number): void {
+      offset = start;
+      select.replaceChildren();
+      for (const time of times.slice(start, start + pageSize)) {
+        const local = localLabel(time, zone, true);
+        const utc = replayTimeLabel(time);
+        select.append(el("option", { value: time }, local ? `${utc} · ${local}` : utc));
+      }
+      newer.disabled = start === 0;
+      older.disabled = start + pageSize >= times.length;
+      update();
     }
-    const update = () => { status.textContent = `${snapshotsAt(snapshots, Date.parse(select.value)).length} products available at this time.`; };
     select.addEventListener("change", update);
     body.append(select);
-    update();
+    if (times.length > pageSize) body.append(newer, older);
+    showPage(0);
     const open = button("Open replay", () => {
       open.disabled = true;
-      void ipc.enterReplay(snapshotsAt(snapshots, Date.parse(select.value))).then((dashboard) => {
+      void ipc.enterReplay(snapshotsAt(select.value)).then((dashboard) => {
         imageryRequest++;
         store.set({ paused: true, activeLesson: null, sunImages: [], sunSequences: {}, imageryError: "Solar imagery is unavailable for this saved replay." });
         applyDashboardForced(dashboard);

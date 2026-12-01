@@ -204,39 +204,29 @@ impl Store {
         // against `+00:00`). `last_seen_at` is written in the same format and
         // relies on the same property.
         let seen = retrieved_at.to_rfc3339();
-        // An upsert reports one changed row either way, so whether the bytes
-        // are new is asked first. The connection is used by one caller at a
-        // time, so nothing can slip in between the two statements.
-        let existed = self
-            .conn
-            .prepare("SELECT 1 FROM snapshots WHERE product = ?1 AND sha256 = ?2")?
-            .exists(params![product, sha])?;
-        // Seeing known bytes again moves `last_seen_at` forward and never back:
-        // a late-arriving older response must not make a row look less recent.
-        self.conn.execute(
-            "INSERT INTO snapshots (product, source_url, retrieved_at, sha256, payload, last_seen_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?3)
-             ON CONFLICT (product, sha256) DO UPDATE
-             SET last_seen_at = MAX(COALESCE(last_seen_at, retrieved_at), excluded.last_seen_at)",
-            params![product, source_url, seen, sha, payload],
+        // Start with a write so SQLite serializes competing connections before
+        // either decides whether this payload is new. A repeat fetch only
+        // binds its hash and metadata, never the potentially large body.
+        let tx = self.conn.unchecked_transaction()?;
+        let updated = tx.execute(
+            "UPDATE snapshots SET last_seen_at = MAX(COALESCE(last_seen_at, retrieved_at), ?3)
+             WHERE product = ?1 AND sha256 = ?2",
+            params![product, sha, seen],
         )?;
-        let snapshot = self
-            .snapshot_by_hash(product, &sha)?
-            .expect("row was just inserted or already present");
-        Ok((snapshot, !existed))
-    }
-
-    fn snapshot_by_hash(&self, product: &str, sha: &str) -> Result<Option<Snapshot>, StoreError> {
-        Ok(self
-            .conn
-            .query_row(
-                &format!(
-                    "SELECT {SNAPSHOT_COLUMNS} FROM snapshots WHERE product = ?1 AND sha256 = ?2"
-                ),
-                params![product, sha],
-                row_to_snapshot,
-            )
-            .optional()?)
+        if updated == 0 {
+            tx.execute(
+                "INSERT INTO snapshots (product, source_url, retrieved_at, sha256, payload, last_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?3)",
+                params![product, source_url, seen, sha, payload],
+            )?;
+        }
+        let snapshot = tx.query_row(
+            &format!("SELECT {SNAPSHOT_COLUMNS} FROM snapshots WHERE product = ?1 AND sha256 = ?2"),
+            params![product, sha],
+            row_to_snapshot,
+        )?;
+        tx.commit()?;
+        Ok((snapshot, updated == 0))
     }
 
     /// The payload the provider most recently returned for a product, used as
@@ -446,9 +436,12 @@ fn row_to_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<Snapshot> {
 
 pub fn sha256_hex(payload: &str) -> String {
     use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(payload.as_bytes());
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(payload.as_bytes()) {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hex
 }
 
 #[cfg(test)]
@@ -520,6 +513,16 @@ mod tests {
                 params![snap.id],
             )
             .unwrap();
+        assert!(s.put_snapshot("p", "https://x", t(9), "[1]").is_err());
+        let seen: String = s
+            .conn
+            .query_row(
+                "SELECT last_seen_at FROM snapshots WHERE id = ?1",
+                params![snap.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(seen, t(0).to_rfc3339(), "failed refresh must roll back");
         assert!(s.snapshot_by_id(snap.id).is_err());
         assert!(s.latest_snapshot("p").is_err());
         assert!(
@@ -621,7 +624,10 @@ mod tests {
     fn payload_hash_is_recorded_for_reproducible_exports() {
         let s = Store::open_in_memory().unwrap();
         let snap = s.put_snapshot("p", "https://x", t(0), "hello").unwrap();
-        assert_eq!(snap.sha256, sha256_hex("hello"));
+        assert_eq!(
+            snap.sha256,
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
         assert_eq!(snap.sha256.len(), 64);
     }
 

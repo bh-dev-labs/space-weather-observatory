@@ -313,7 +313,7 @@ async fn evaluate_alert_state(state: &AppState) -> CmdResult<AlertView> {
     // Replay runs at the dataset's own time, which is what it was assembled at.
     let (dashboard, now) = match replay.as_ref() {
         Some(session) => {
-            let d = AppState::replay_dashboard(session, wall_now);
+            let d = session.dashboard.clone();
             let at = d.assembled_at;
             (d, at)
         }
@@ -536,7 +536,7 @@ pub struct SnapshotRef {
 }
 
 /// Most snapshot references returned by one `list_snapshots` call.
-const MAX_SNAPSHOT_LIST: u32 = 1_000;
+const MAX_SNAPSHOT_LIST: u32 = *crate::settings::SNAPSHOT_RETENTION_RANGE.end();
 
 #[tauri::command]
 pub async fn list_snapshots(
@@ -548,9 +548,11 @@ pub async fn list_snapshots(
         return Err(format!("unknown product {product}"));
     }
     let limit = limit.unwrap_or(48).min(MAX_SNAPSHOT_LIST);
-    let store = state.store.lock().await;
-    let rows = store
-        .snapshot_index(&product, limit)
+    let store = state.store.clone().lock_owned().await;
+    let key = product.clone();
+    let rows = tokio::task::spawn_blocking(move || store.snapshot_index(&key, limit))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
     Ok(rows
         .into_iter()
@@ -582,13 +584,7 @@ pub async fn enter_replay(
         .max()
         .map(|t| format!("replay:{}", t.to_rfc3339()))
         .unwrap_or_else(|| "replay".into());
-    *state.replay.write().await = Some(crate::ReplaySession {
-        mode: Mode::Replay,
-        payloads,
-        memory: AlertMemory::default(),
-        label,
-    });
-    Ok(state.dashboard().await)
+    Ok(state.start_replay(Mode::Replay, payloads, label).await)
 }
 
 /// Load the snapshots a replay was asked for. The request is honoured exactly
@@ -628,13 +624,13 @@ fn replay_payloads(
 
 #[tauri::command]
 pub async fn enter_demo(state: State<'_, AppState>) -> CmdResult<SharedDashboard> {
-    *state.replay.write().await = Some(crate::ReplaySession {
-        mode: Mode::Demo,
-        payloads: demo::payloads(),
-        memory: AlertMemory::default(),
-        label: format!("demo:{}", demo::captured_at().to_rfc3339()),
-    });
-    Ok(state.dashboard().await)
+    Ok(state
+        .start_replay(
+            Mode::Demo,
+            demo::payloads(),
+            format!("demo:{}", demo::captured_at().to_rfc3339()),
+        )
+        .await)
 }
 
 #[tauri::command]
@@ -1028,12 +1024,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::new(dir.path().join("config"), dir.path().join("data")).unwrap();
         let before = state.alert_memory.read().await.clone();
-        *state.replay.write().await = Some(crate::ReplaySession {
-            mode: Mode::Demo,
-            payloads: demo::payloads(),
-            memory: AlertMemory::default(),
-            label: "demo".into(),
-        });
+        let first = state
+            .start_replay(Mode::Demo, demo::payloads(), "demo".into())
+            .await;
+        let again = state.dashboard().await;
+        assert!(std::sync::Arc::ptr_eq(&first.0, &again.0));
         let view = evaluate_alert_state(&state).await.unwrap();
         assert_eq!(view.context, Mode::Demo);
         assert!(
